@@ -108,7 +108,7 @@ export DEVAGENT_API_KEY=...
 export DEVAGENT_EFFORT=high             # 可选：none / low / medium / high / xhigh / max
 ```
 
-思考强度也可以在交互模式里用 `/effort <档位>` 随时调整，`/effort default` 恢复为不发（用模型默认值）。各协议自动映射：chat 发 `reasoning_effort`，responses 发 `reasoning.effort`，anthropic 发 `output_config.effort`（Anthropic 新模型关不掉思考，`none` 按 `low` 发）。模型不支持某一档时以接口报错为准。
+思考强度也可以在交互模式里用 `/effort <档位>` 随时调整，`/effort default` 恢复为不发（用模型默认值）。各协议自动映射：chat 发 `reasoning_effort`，responses 发 `reasoning.effort`，anthropic 发 `output_config.effort`（Anthropic 新模型关不掉思考，`none` 按 `low` 发）。网关或模型不认识这个参数（返回 400 / 422）时，自动去掉它重发一次并提示，之后按模型默认值继续。
 
 MCP Server 写在 `~/.devagent/config.json` 里（仓库自带一个示范 Server，提供 `calculate`、`get_system_time` 两个工具）：
 

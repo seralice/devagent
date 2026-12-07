@@ -85,6 +85,8 @@ class Repl:
         self.start_lock = threading.Lock()  # 观察线程和用户可能同时发起新任务，串行化
         agent.repl = self           # 斜杠命令（/agents、/agent）要读焦点状态
 
+        # 历史文件写不进去时 append_to_history 会抛异常，输入框就不会清空；不依赖入口是否建过目录
+        HOME_DIR.mkdir(parents=True, exist_ok=True)
         self.buffer = Buffer(multiline=True, history=FileHistory(str(HOME_DIR / "history")),
                              completer=CommandCompleter(), complete_while_typing=True,
                              auto_suggest=AutoSuggestFromHistory(), accept_handler=self.on_accept)

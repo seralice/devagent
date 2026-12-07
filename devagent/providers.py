@@ -20,7 +20,8 @@ usage 统一成 4 个数：input（本次请求的全部输入，含缓存部分
 
 思考强度（effort）对用户统一成 EFFORTS 这几档，由各协议自己映射：chat 发 reasoning_effort，responses 发
 reasoning.effort，anthropic 发 output_config.effort（没有 none 档：新模型关不掉思考，none 按最低的 low 发）。
-None 表示不发，用模型自己的默认值。
+None 表示不发，用模型自己的默认值。网关不认识这个参数（返回 400 / 422）时去掉它重发一次，
+成功就提示一次并在这个 provider 上不再发；重发仍失败说明是别的问题，抛出重发的错误。
 """
 import copy
 import json
@@ -40,6 +41,24 @@ def make_usage(input=0, output=0, cache_read=0, cache_write=0):
 
 
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+
+
+EFFORT_KEYS = ("reasoning_effort", "reasoning", "output_config")
+
+
+def create(provider, fn, **kw):
+    """调用 SDK 的 create；带思考强度参数被拒时去掉它重发（兜底：部分网关 / 模型不支持）。"""
+    key = next((k for k in EFFORT_KEYS if k in kw), None)
+    try:
+        return fn(**kw)
+    except Exception as e:
+        if key is None or getattr(e, "status_code", None) not in (400, 422):
+            raise
+        resp = fn(**{k: v for k, v in kw.items() if k != key})
+        provider.effort = None
+        from devagent import ui
+        ui.info(f"接口不接受思考强度参数 {key}，已忽略，按模型默认值继续（换模型或 /effort 会重新尝试）")
+        return resp
 
 
 def assistant(text, calls, usage, reasoning=None):
@@ -126,10 +145,13 @@ class ChatProvider:
                 wire.append({"role": "user", "content": to_chat_content(m["content"])})
         specs = [{"type": "function", "function": t} for t in tools]
         return dict(model=self.model, messages=wire, tools=specs, tool_choice="auto" if allow_tools else "none",
-                    **({"reasoning_effort": self.effort} if self.effort else {}))
+                    **self._effort())
+
+    def _effort(self):
+        return {"reasoning_effort": self.effort} if self.effort else {}
 
     def complete(self, system, messages, tools, allow_tools=True):
-        resp = self.client.chat.completions.create(**self._request(system, messages, tools, allow_tools))
+        resp = create(self, self.client.chat.completions.create, **self._request(system, messages, tools, allow_tools))
         reply, u = resp.choices[0].message, resp.usage
         usage = make_usage(u.prompt_tokens, u.completion_tokens,
                            getattr(u.prompt_tokens_details, "cached_tokens", 0)) if u else make_usage()
@@ -153,10 +175,11 @@ class ChatProvider:
         """
         req = self._request(system, messages, tools, allow_tools)
         try:
-            resp = self.client.chat.completions.create(**req, stream=True, stream_options={"include_usage": True})
+            resp = create(self, self.client.chat.completions.create, **req, stream=True,
+                          stream_options={"include_usage": True})
         except Exception:
             # 部分网关不认 stream_options，退回不带 usage 的普通流（用量记 0，不影响对话）
-            resp = self.client.chat.completions.create(**req, stream=True)
+            resp = create(self, self.client.chat.completions.create, **req, stream=True)
 
         text, thought, field, usage = [], [], "", make_usage()
         pending = {}  # index -> {"id", "name", "arguments"}
@@ -215,9 +238,9 @@ class ResponsesProvider:
         specs = [{"type": "function", **t} for t in tools]
 
         # store=False：不依赖服务端保存的会话，每轮都带完整历史，和另外两种协议保持一致
-        resp = self.client.responses.create(model=self.model, instructions=system, input=items, tools=specs, store=False,
-                                            tool_choice="auto" if allow_tools else "none",
-                                            **({"reasoning": {"effort": self.effort}} if self.effort else {}))
+        resp = create(self, self.client.responses.create, model=self.model, instructions=system, input=items, tools=specs,
+                      store=False, tool_choice="auto" if allow_tools else "none",
+                      **({"reasoning": {"effort": self.effort}} if self.effort else {}))
         u = resp.usage
         usage = make_usage(u.input_tokens, u.output_tokens,
                            getattr(u.input_tokens_details, "cached_tokens", 0)) if u else make_usage()
@@ -282,10 +305,9 @@ class AnthropicProvider:
         if wire:
             wire[-1]["content"][-1]["cache_control"] = {"type": "ephemeral"}
 
-        resp = self.client.messages.create(model=self.model, system=system_blocks, messages=wire, tools=specs, max_tokens=8192,
-                                           tool_choice={"type": "auto" if allow_tools else "none"},
-                                           **({"output_config": {"effort": "low" if self.effort == "none" else self.effort}}
-                                              if self.effort else {}))
+        resp = create(self, self.client.messages.create, model=self.model, system=system_blocks, messages=wire, tools=specs,
+                      max_tokens=8192, tool_choice={"type": "auto" if allow_tools else "none"},
+                      **({"output_config": {"effort": "low" if self.effort == "none" else self.effort}} if self.effort else {}))
         u = resp.usage
         read, write = u.cache_read_input_tokens or 0, u.cache_creation_input_tokens or 0
         # 统一成 OpenAI 口径（input 含缓存部分），命中率才能都用 cache_read / input 算
