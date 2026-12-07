@@ -159,6 +159,8 @@ class Repl:
     def meta_text(self):
         a = self.agent
         rows = [("class:meta.mode", a.config["api"]), ("class:meta", f" · {a.config['model']}")]
+        if a.config.get("effort"):
+            rows.append(("class:meta", f" · {a.config['effort']}"))
         if self.focus is not None:
             rows += [("class:meta", " · "), ("class:focus.bar", f" ⇢ {self.focus.name} ")]
         return rows

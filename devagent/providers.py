@@ -17,6 +17,10 @@ usage 统一成 4 个数：input（本次请求的全部输入，含缓存部分
     responses  回复的全部 output item（含带 encrypted_content 的 reasoning item），按原顺序原样回传
 换了协议或模型就不传：signature / 加密内容只对产生它的模型有效，其余字段照常转换，历史仍然不用改。
 原样回传时请求前缀不变，不影响缓存。
+
+思考强度（effort）对用户统一成 EFFORTS 这几档，由各协议自己映射：chat 发 reasoning_effort，responses 发
+reasoning.effort，anthropic 发 output_config.effort（没有 none 档：新模型关不掉思考，none 按最低的 low 发）。
+None 表示不发，用模型自己的默认值。
 """
 import copy
 import json
@@ -33,6 +37,9 @@ def parse_args(raw):
 def make_usage(input=0, output=0, cache_read=0, cache_write=0):
     # 各家网关经常把没有的字段返回成 None
     return {"input": input or 0, "output": output or 0, "cache_read": cache_read or 0, "cache_write": cache_write or 0}
+
+
+EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 
 
 def assistant(text, calls, usage, reasoning=None):
@@ -96,9 +103,9 @@ def to_anthropic_content(content):
 class ChatProvider:
     """OpenAI Chat Completions：system 是第一条消息，工具结果用 role=tool 回填。前缀缓存由服务端自动完成。"""
 
-    def __init__(self, model, base_url, api_key):
+    def __init__(self, model, base_url, api_key, effort=None):
         from openai import OpenAI
-        self.client, self.model = OpenAI(base_url=base_url, api_key=api_key), model
+        self.client, self.model, self.effort = OpenAI(base_url=base_url, api_key=api_key), model, effort
 
     def _request(self, system, messages, tools, allow_tools):
         """内部格式 → Chat Completions 请求参数。complete 和 stream 共用，两边的请求前缀完全一致，缓存能命中。"""
@@ -118,8 +125,8 @@ class ChatProvider:
             else:
                 wire.append({"role": "user", "content": to_chat_content(m["content"])})
         specs = [{"type": "function", "function": t} for t in tools]
-        return dict(model=self.model, messages=wire, tools=specs,
-                    tool_choice="auto" if allow_tools else "none")
+        return dict(model=self.model, messages=wire, tools=specs, tool_choice="auto" if allow_tools else "none",
+                    **({"reasoning_effort": self.effort} if self.effort else {}))
 
     def complete(self, system, messages, tools, allow_tools=True):
         resp = self.client.chat.completions.create(**self._request(system, messages, tools, allow_tools))
@@ -184,9 +191,9 @@ class ChatProvider:
 class ResponsesProvider:
     """OpenAI Responses：输入是一串 item，工具调用和结果各是独立的 item，用 call_id 对应。"""
 
-    def __init__(self, model, base_url, api_key):
+    def __init__(self, model, base_url, api_key, effort=None):
         from openai import OpenAI
-        self.client, self.model = OpenAI(base_url=base_url, api_key=api_key), model
+        self.client, self.model, self.effort = OpenAI(base_url=base_url, api_key=api_key), model, effort
 
     def complete(self, system, messages, tools, allow_tools=True):
         items = []
@@ -209,7 +216,8 @@ class ResponsesProvider:
 
         # store=False：不依赖服务端保存的会话，每轮都带完整历史，和另外两种协议保持一致
         resp = self.client.responses.create(model=self.model, instructions=system, input=items, tools=specs, store=False,
-                                            tool_choice="auto" if allow_tools else "none")
+                                            tool_choice="auto" if allow_tools else "none",
+                                            **({"reasoning": {"effort": self.effort}} if self.effort else {}))
         u = resp.usage
         usage = make_usage(u.input_tokens, u.output_tokens,
                            getattr(u.input_tokens_details, "cached_tokens", 0)) if u else make_usage()
@@ -232,11 +240,11 @@ class AnthropicProvider:
     """Anthropic Messages：system 单独传，工具调用是 assistant 的 tool_use 块，结果放进 user 消息的 tool_result 块。
     缓存不是自动的，要自己打 cache_control 断点。"""
 
-    def __init__(self, model, base_url, api_key, input_includes_cache=False):
+    def __init__(self, model, base_url, api_key, input_includes_cache=False, effort=None):
         from anthropic import Anthropic
         # SDK 会自己拼 /v1/messages，三种协议共用一个 base_url 时要去掉结尾的 /v1
         base_url = base_url.rstrip("/").removesuffix("/v1") if base_url else None
-        self.client, self.model = Anthropic(base_url=base_url, api_key=api_key), model
+        self.client, self.model, self.effort = Anthropic(base_url=base_url, api_key=api_key), model, effort
         # 官方 API 的 input_tokens 不含缓存部分；部分网关按 OpenAI 口径返回，已经含了。
         # 自动判断会在"新增内容比缓存还多"的那一步误判，所以由配置指定
         self.input_includes_cache = input_includes_cache
@@ -275,7 +283,9 @@ class AnthropicProvider:
             wire[-1]["content"][-1]["cache_control"] = {"type": "ephemeral"}
 
         resp = self.client.messages.create(model=self.model, system=system_blocks, messages=wire, tools=specs, max_tokens=8192,
-                                           tool_choice={"type": "auto" if allow_tools else "none"})
+                                           tool_choice={"type": "auto" if allow_tools else "none"},
+                                           **({"output_config": {"effort": "low" if self.effort == "none" else self.effort}}
+                                              if self.effort else {}))
         u = resp.usage
         read, write = u.cache_read_input_tokens or 0, u.cache_creation_input_tokens or 0
         # 统一成 OpenAI 口径（input 含缓存部分），命中率才能都用 cache_read / input 算
@@ -314,4 +324,4 @@ def make_provider(config):
     args = [config["model"], config["base_url"], config["api_key"]]
     if api == "anthropic":
         args.append(config.get("anthropic_input_includes_cache", False))
-    return PROVIDERS[api](*args)
+    return PROVIDERS[api](*args, effort=config.get("effort"))

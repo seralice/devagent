@@ -124,13 +124,15 @@ class Agent:
         self.last_answer_streamed = False
         self.last_action = ""
 
-    def switch_model(self, api=None, model=None):
-        """换协议或模型：只重建 provider。对话历史是内部格式，不用改。协议名不对时抛 ValueError，原配置不变。"""
+    def switch_model(self, api=None, model=None, effort=None):
+        """换协议、模型或思考强度：只重建 provider。对话历史是内部格式，不用改。协议名不对时抛 ValueError，原配置不变。"""
         new = dict(self.config)
         if api:
             new["api"] = api
         if model:
             new["model"] = model
+        if effort:
+            new["effort"] = None if effort == "default" else effort
         self.provider = make_provider(new)
         self.config = new
 

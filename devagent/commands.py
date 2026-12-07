@@ -3,7 +3,7 @@ from devagent import session as session_store
 from devagent import snapshot, ui
 from devagent.subagents import RUNNING, WAITING
 from devagent.prompt import build_system_prompt
-from devagent.providers import PROVIDERS
+from devagent.providers import EFFORTS, PROVIDERS
 
 
 # ↓ 示范：每个命令是一个函数 (agent, arg)，arg 是命令后面的文字
@@ -40,6 +40,18 @@ def cmd_api(agent, arg):
     else:
         agent.switch_model(api=arg)
         ui.info(f"已切换协议为：{arg}")
+
+
+def cmd_effort(agent, arg):
+    # 不带参数时显示当前档位；default 表示不发这个参数，用模型自己的默认值
+    level = arg.strip().lower()
+    if not level:
+        ui.info(f"当前思考强度：{agent.config.get('effort') or 'default'}（可选 {' / '.join(EFFORTS)} / default）")
+    elif level not in EFFORTS + ("default",):
+        ui.error(f"不支持的思考强度，请在 {' / '.join(EFFORTS)} / default 中选择")
+    else:
+        agent.switch_model(effort=level)
+        ui.info(f"思考强度已设为：{level}")
 
 
 def cmd_usage(agent, arg):
@@ -243,6 +255,7 @@ COMMANDS = {
     "/help": (cmd_help, "显示所有命令"),
     "/model": (cmd_model, "查看或切换模型，例：/model gpt-4o"),
     "/api": (cmd_api, "切换协议：chat / responses / anthropic"),
+    "/effort": (cmd_effort, "思考强度：none / low / medium / high / xhigh / max / default"),
     "/usage": (cmd_usage, "查看本次会话的 token 和缓存统计"),
     "/clear": (cmd_clear, "新开一个会话，旧会话保留可用 /resume 找回"),
     "/session": (cmd_session, "当前会话的 id、路径和消息数"),

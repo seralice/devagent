@@ -1,6 +1,6 @@
 """配置与目录。
 
-配置优先级：环境变量 DEVAGENT_API / DEVAGENT_MODEL / DEVAGENT_BASE_URL / DEVAGENT_API_KEY
+配置优先级：环境变量 DEVAGENT_API / DEVAGENT_MODEL / DEVAGENT_BASE_URL / DEVAGENT_API_KEY / DEVAGENT_EFFORT
          > ~/.devagent/config.json > 默认值。
 只能写在 config.json 里的：mcp_servers；anthropic_input_includes_cache（网关返回的 Anthropic input_tokens
 已含缓存部分时设为 true，否则命中率会被算低，见 providers.py）。
@@ -13,7 +13,7 @@ from pathlib import Path
 
 HOME_DIR = Path.home() / ".devagent"
 BUILTIN_EXTENSIONS = Path(__file__).parent / "extensions"
-DEFAULTS = {"api": "chat", "model": "gpt-4o-mini", "base_url": None, "api_key": None}
+DEFAULTS = {"api": "chat", "model": "gpt-4o-mini", "base_url": None, "api_key": None, "effort": None}
 
 
 def load_config():

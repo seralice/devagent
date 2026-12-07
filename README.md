@@ -105,7 +105,10 @@ export DEVAGENT_API=anthropic          # chat / responses / anthropic
 export DEVAGENT_MODEL=claude-sonnet-4-5
 export DEVAGENT_BASE_URL=https://api.anthropic.com
 export DEVAGENT_API_KEY=...
+export DEVAGENT_EFFORT=high             # 可选：none / low / medium / high / xhigh / max
 ```
+
+思考强度也可以在交互模式里用 `/effort <档位>` 随时调整，`/effort default` 恢复为不发（用模型默认值）。各协议自动映射：chat 发 `reasoning_effort`，responses 发 `reasoning.effort`，anthropic 发 `output_config.effort`（Anthropic 新模型关不掉思考，`none` 按 `low` 发）。模型不支持某一档时以接口报错为准。
 
 MCP Server 写在 `~/.devagent/config.json` 里（仓库自带一个示范 Server，提供 `calculate`、`get_system_time` 两个工具）：
 
@@ -117,7 +120,7 @@ MCP Server 写在 `~/.devagent/config.json` 里（仓库自带一个示范 Serve
 }
 ```
 
-交互模式下的命令：`/help`、`/model`、`/api`、`/usage`、`/clear`、`/session`、`/resume`、`/system`、`/plan`、`/swarm`、`/agents`、`/agent`、`/back`、`/send`、`/kill`、`/snapshot`、`/rollback`、`/exit`。
+交互模式下的命令：`/help`、`/model`、`/api`、`/effort`、`/usage`、`/clear`、`/session`、`/resume`、`/system`、`/plan`、`/swarm`、`/agents`、`/agent`、`/back`、`/send`、`/kill`、`/snapshot`、`/rollback`、`/exit`。
 
 ### 计划模式
 
