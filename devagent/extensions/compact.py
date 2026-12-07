@@ -67,7 +67,6 @@ def register(agent):
         if cut == 0:
             return
         old = agent.messages[:cut]
-        old = agent.messages[:cut]
         path = archive(agent, old)
         summary = summarize(agent, old)
         agent.messages = [{"role": "user", "content": f"上下文已压缩，原会话存储在:{path} 摘要:{summary}"}] + agent.messages[cut:]

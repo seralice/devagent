@@ -3,6 +3,7 @@
 对话内容直接打印进终端自己的滚动区，不开全屏界面，所以鼠标滚轮、选中复制都由终端处理。
 交互模式下输入框由 repl.py 常驻在最底部，打印的内容会出现在它上方。
 """
+import sys
 import threading
 import time
 
@@ -86,9 +87,11 @@ class Gutter:
 
 
 def user(text):
-    """用户消息：左边一条桃色竖条 + 深色底，和模型的回答一眼区分开。"""
+    """用户消息：左边一条桃色竖条 + 深色底，和模型的回答一眼区分开。
+    下面留一行空白：输入框紧跟在最后一行后面时会和刚发的内容粘在一起，分不清哪里是新消息。"""
     console.print()
     console.print(Gutter(Text(f" {text} ", TEXT), "┃ ", mark_style=PRIMARY, bg=BG_PANEL))
+    console.print()
 
 
 def _tag(label):
@@ -119,7 +122,49 @@ def output(text, label=""):
     console.print(Gutter(body, " " * INDENT + "│ ", mark_style=BORDER_SUBTLE))
 
 
-def answer(text):
+class Stream:
+    """流式输出：普通文本边收边打，思考内容先攒着、最后压成一行。
+
+    直接写 sys.stdout：交互模式下它被 patch_stdout 接管过，写出来的内容会出现在输入框上方。
+    思考内容不逐字打的原因：一个 Coder 模型一次思考几千字，铺满整屏就把真正的回答挤走了；
+    而且思考内容不进对话历史（见 providers.ChatProvider.stream），所以只在步骤结束时给一行摘要。
+    """
+
+    def __init__(self, label=""):
+        self.label = label
+        self.started = False
+        self.reasoning_chars = 0
+        self.reasoning_head = ""
+
+    def text(self, delta):
+        if not self.started:
+            if self.label:
+                sys.stdout.write(" " * INDENT)
+                console.print(_tag(self.label), end="", highlight=False)
+            sys.stdout.write(chr(10) + " " * INDENT)
+            self.started = True
+        sys.stdout.write(delta)
+        sys.stdout.flush()
+
+    def reasoning(self, delta):
+        self.reasoning_chars += len(delta)
+        if not self.reasoning_head:
+            self.reasoning_head = " ".join(delta.split())[:48]
+
+    def end(self):
+        if self.started:
+            sys.stdout.write(chr(10))
+            sys.stdout.flush()
+            self.started = False
+        if self.reasoning_chars:
+            head = f" · {self.reasoning_head}…" if self.reasoning_head else ""
+            console.print(Text(" " * INDENT + f"╎ 思考 {self.reasoning_chars} 字（已折叠）{head}", MUTED))
+            self.reasoning_chars, self.reasoning_head = 0, ""
+
+
+def answer(text, streamed=False):
+    if streamed and text:
+        return  # 已经边收边打在屏幕上，再渲染一遍会重复
     console.print()
     console.print(Gutter(AnswerMarkdown(text or "（模型没有给出文字回答）"), " " * INDENT))
 
@@ -130,6 +175,12 @@ def info(text, label=""):
 
 def error(text):
     console.print(Text(" " * INDENT + text, f"bold {RED}"))
+
+
+def first_line(text, n=60):
+    """一条输出的第一行（跳过空行），给子 Agent 侧栏的"最近在做什么"用。"""
+    line = next((l.strip() for l in (text or "").splitlines() if l.strip()), "")
+    return line[:n] + ("…" if len(line) > n else "")
 
 
 def plain(text):

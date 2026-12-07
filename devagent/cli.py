@@ -3,22 +3,31 @@ import sys
 import time
 from pathlib import Path
 
-from devagent import ui
+from devagent import snapshot, ui
 from devagent.agent import MAX_STEPS, Agent
 from devagent.commands import run_command
 from devagent.config import HOME_DIR, load_config
 
+GUARD = None  # main() 里建：任务前拍快照，任务后自检，改坏了自动回滚
+
 
 def run_one(agent, task):
+    """跑一个任务。task 为 None 表示只投递后台子 Agent 的汇报（见 repl.start_task 的自动续轮）。"""
     before, start = dict(agent.usage), time.monotonic()
+    if GUARD is not None and task is not None:
+        GUARD.task_started()
     try:
-        ui.answer(agent.run_task(task))
+        answer = agent.run_task(task)
+        if task is not None:
+            ui.answer(answer, streamed=agent.last_answer_streamed)
     except KeyboardInterrupt:
         agent.close_dangling_calls()
         ui.error("已中断")
     except Exception as e:
         agent.close_dangling_calls()
         ui.error(f"出错：{e!r}")
+    if GUARD is not None and task is not None:
+        GUARD.task_finished()
     ui.status({key: agent.usage[key] - before[key] for key in before}, time.monotonic() - start, agent.config["model"])
 
 
@@ -28,6 +37,9 @@ def main():
         sys.exit(f"没有配置 API key：设置环境变量 DEVAGENT_API_KEY，或写进 {HOME_DIR / 'config.json'}")
     for d in ["tools", "extensions"]:
         (HOME_DIR / d).mkdir(parents=True, exist_ok=True)
+
+    global GUARD
+    GUARD = snapshot.Guard(ui)
 
     agent = Agent(config, Path.cwd())
     agent.mcp.load_from_config(config.get("mcp_servers", {}))
@@ -44,6 +56,9 @@ def main():
         ui.clear()
     ui.banner(agent)
     if sys.stdin.isatty():
+        # 交互模式：有人盯着，步数不限；swarm 默认后台派发；主 Agent 的回答流式输出
+        agent.interactive = True
+        agent.stream_sink = ui.Stream()
         from devagent.repl import Repl
         Repl(agent, run_one).run()
     else:

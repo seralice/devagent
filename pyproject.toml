@@ -10,7 +10,7 @@ requires-python = ">=3.10"
 dependencies = ["openai>=1.40", "anthropic>=0.40", "prompt_toolkit>=3.0", "rich>=13"]
 
 [project.scripts]
-devagent = "devagent.cli:main"
+devagent = "devagent.boot:main"
 
 [tool.setuptools]
 packages = ["devagent", "devagent.extensions"]

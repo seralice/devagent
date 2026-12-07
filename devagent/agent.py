@@ -19,6 +19,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from devagent import plan, swarm, ui
+from devagent.subagents import Manager
 from devagent.bash import BASH_TOOL, run_bash
 from devagent.config import BUILTIN_EXTENSIONS, search_dirs
 from devagent.mcp import McpManager
@@ -109,6 +110,17 @@ class Agent:
         self.label = ""           # 子 Agent 在自己打印的命令 / 输出前加的名字
         self.system_extra = ""    # 追加到系统提示词末尾（子 Agent 的角色和任务说明）
         self.cancel_event = None  # threading.Event，主 Agent 被中断时置位，子 Agent 看到就停
+        # ---------- 后台子 Agent 与运行时观察 ----------
+        self.subagents = Manager(self)  # 子 Agent 的这个字段会被置成 None（不能再套娃）
+        self.inbox = []           # 追加指示 / 子 Agent 汇报，下一步开始时作为 user 消息插入
+        self.interactive = False  # 交互模式下 swarm 默认后台派发；无人值守前台等完
+        self.current_step = 0     # 当前第几步，侧栏和 /agents 显示用
+        self.trace_sink = None    # 子 Agent 的界面回调：(kind, text) -> None
+        self.step_sink = None     # 子 Agent 每进入一步的回调：(step) -> None
+        self.stream_sink = None   # 流式输出回调对象（见 ui.Stream），无人值守 / 子 Agent 时为 None
+        self.last_streamed = False       # 这一步调用模型时是否流式输出（决定最后要不要再渲染一遍回答）
+        self.last_answer_streamed = False
+        self.last_action = ""
 
     def switch_model(self, api=None, model=None):
         """换协议或模型：只重建 provider。对话历史是内部格式，不用改。协议名不对时抛 ValueError，原配置不变。"""
@@ -119,6 +131,35 @@ class Agent:
             new["model"] = model
         self.provider = make_provider(new)
         self.config = new
+
+    # ---------- 观察：给侧栏和 /agent 用的轨迹 ----------
+
+    def note(self, kind, text):
+        """记一条轨迹（命令、输出、说明），子 Agent 由 subagents.Manager 收集。"""
+        if self.trace_sink:
+            self.trace_sink(kind, text)
+
+    def collect_reports(self):
+        """把后台子 Agent 的汇报作为 user 消息插进对话。只在步骤边界调用，避免打断工具批次。"""
+        if not self.subagents:
+            return
+        for report in self.subagents.collect_reports():
+            self.messages.append({"role": "user", "content": report})
+
+    def pending_reports(self):
+        return bool(self.subagents and self.subagents.has_pending())
+
+    def check_inbox(self):
+        """追加指示：主 Agent 由人类的 /agent 命令写入，子 Agent 由 agent_send 写入。"""
+        if not self.inbox:
+            return
+        # 原地清空：inbox 可能和 subagents.Subagent 共用同一个 list（见 swarm.make_child），
+        # 重新赋值会换掉对象，子 Agent 的收件箱就永远显示"还有没读的指示"
+        pending = self.inbox[:]
+        del self.inbox[:]
+        text = chr(10).join(pending)
+        self.messages.append({"role": "user", "content": "（用户/主 Agent 的追加指示）" + chr(10) + text})
+        self.note("note", f"收到追加指示：{text[:80]}")
 
     def on(self, event, fn):
         self.handlers[event].append(fn)
@@ -160,7 +201,7 @@ class Agent:
         """发给模型的工具列表。swarm 模式开着、且不是子 Agent 时多一个 swarm 工具；关掉就消失。"""
         specs = [BASH_TOOL, *self.mcp.get_tool_specs()]
         if self.swarm_mode and not self.is_worker:
-            specs.append(swarm.SWARM_TOOL)
+            specs += [swarm.SWARM_TOOL, swarm.STATUS_TOOL, swarm.SEND_TOOL, swarm.KILL_TOOL]
         return specs
 
     def build_system(self):
@@ -180,9 +221,17 @@ class Agent:
 
     def call_model(self, system, allow_tools=True):
         tools = self.tool_specs()
-        # 子 Agent 并行跑时共用同一个终端，转圈会互相打架，所以只有主 Agent 画
+        # 子 Agent 并行跑时共用同一个终端，转圈和流式输出会互相打架，所以只有主 Agent 用
+        sink = self.stream_sink if not self.is_worker else None
         with (nullcontext() if self.is_worker else ui.thinking()):
-            reply = wait_interruptibly(self.provider.complete, system, self.messages, tools, allow_tools)
+            if sink is not None and hasattr(self.provider, "stream"):
+                try:
+                    reply = wait_interruptibly(self.provider.stream, system, self.messages, tools, allow_tools, sink)
+                finally:
+                    sink.end()
+            else:
+                reply = wait_interruptibly(self.provider.complete, system, self.messages, tools, allow_tools)
+        self.last_streamed = sink is not None
         self.add_usage(reply["usage"])
         self.context_tokens = reply["usage"]["input"] + reply["usage"]["output"]
         return reply
@@ -203,44 +252,77 @@ class Agent:
             if not command:
                 return "缺少command参数"
             return run_bash(command, self.cwd)
-        if name == "swarm" and self.swarm_mode and not self.is_worker:
-            return swarm.run(self, args)
+        if self.swarm_mode and not self.is_worker:
+            if name == "swarm":
+                return swarm.run(self, args)
+            if name == "agent_status":
+                return self.subagents.board()
+            if name == "agent_send":
+                sub = self.subagents.get(str(args.get("name") or ""))
+                if sub is None:
+                    return f"没有名叫 {args.get('name')!r} 的子 Agent，用 agent_status 查看"
+                if not sub.send(str(args.get("message") or "")):
+                    return f"{sub.name} 已经结束（{sub.status}），收不到新指示；需要继续就重新派一个"
+                return f"已把指示追加给 {sub.name}，它会在下一步收到"
+            if name == "agent_kill":
+                target = str(args.get("name") or "").strip()
+                if target.lower() == "all":
+                    return f"已终止 {self.subagents.kill_all(str(args.get('reason') or '主 Agent 终止'))} 个后台子 Agent"
+                sub = self.subagents.get(target)
+                if sub is None:
+                    return f"没有名叫 {target!r} 的子 Agent，用 agent_status 查看"
+                return (f"已终止 {sub.name}，它会在当前步骤结束时停下并回报"
+                        if sub.kill(str(args.get("reason") or "主 Agent 终止")) else f"{sub.name} 已经结束（{sub.status}）")
         if self.mcp.has_tool(name):
             return self.mcp.call_tool(name, args)
         return f"未知工具:{name}"
 
-    def run_task(self, task):
-        """Agent loop：调用模型 → 执行它要的命令 → 把结果喂回去，直到模型不再调用工具。"""
+    def run_task(self, task=None):
+        """Agent loop：调用模型 → 执行它要的命令 → 把结果喂回去，直到模型不再调用工具。
+
+        task 为 None 表示"不追加新的用户消息，只把后台子 Agent 的汇报投进去跑一轮"——
+        交互模式在子 Agent 全部结束后用这种方式自动续上一轮（见 repl.start_task）。"""
         if not self.is_worker:
             self.load_extensions()  # 子 Agent 用自己的钩子副本（见 swarm.make_child），这里不再重载
         system = self.build_system()
-        user_content = parse_user_content(task, self.cwd)
-        self.messages.append({"role": "user", "content": user_content})
+        if task is not None:
+            self.messages.append({"role": "user", "content": parse_user_content(task, self.cwd)})
 
-        answer = None
+        answer, answer_streamed = None, False
         for step in itertools.count() if self.max_steps is None else range(self.max_steps):
-            self.check_cancel()  # 主 Agent 被 Ctrl+C 后，子 Agent 不再开始新的一步
+            self.check_cancel()  # 主 Agent 被父会话中断后，子 Agent 不再开始新的一步
+            self.current_step = step + 1
+            if self.step_sink:
+                self.step_sink(self.current_step)
+            self.collect_reports()  # 后台子 Agent 的汇报作为 user 消息插进来（只在步骤边界，不打断工具批次）
+            self.check_inbox()      # 人类 / 主 Agent 的追加指示
             self.emit("turn_start", step)
             reply = self.call_model(system)
             self.messages.append(reply)
             if not reply["tool_calls"]:
-                answer = reply["text"]
+                answer, answer_streamed = reply["text"], self.last_streamed
                 break
             for call in reply["tool_calls"]:
                 name, args = call["name"], call["args"]
-                ui.command(args.get("command", "") if name == "bash" else f"{name} {args}", self.label)
+                shown = args.get("command", "") if name == "bash" else f"{name} {args}"
+                self.last_action = " ".join(shown.split())[:60]
+                self.note("command", self.last_action)
+                ui.command(shown, self.label)
+                # tool_result 钩子也放在 try 里：扩展处理结果时抛异常，同样回填给模型，不让整个任务崩掉
                 try:
                     output = self.dispatch(call)
+                    output = self.emit("tool_result", output, call=call)
                 except Exception as e:
                     output = f"工具:{name},执行出错:{e!r},检查参数后重试!"
-
-                output = self.emit("tool_result", output, call=call)
+                self.note("output", ui.first_line(output))
                 ui.output(output, self.label)
                 self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
 
         if answer is None:
             self.check_cancel()
             answer = self.summarize(system)
+            answer_streamed = self.last_streamed
+        self.last_answer_streamed = answer_streamed
         self.emit("agent_end", answer)
         return answer
 

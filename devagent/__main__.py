@@ -1,3 +1,3 @@
-from devagent.cli import main
+from devagent.boot import main
 
 main()

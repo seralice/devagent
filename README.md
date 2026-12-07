@@ -10,9 +10,11 @@
 ## 架构
 
 ```
+boot.py                 启动器：import 之前先自检，起不来就用上一份已验证快照恢复
+      │
 cli.py / repl.py        命令行入口；常驻底部输入框，Agent 在后台线程运行，可随时 Ctrl+C 中断
       │
-agent.py                agent loop + 事件总线 + 扩展加载 + 工具分发（bash / MCP）
+agent.py                agent loop + 事件总线 + 扩展加载 + 工具分发（bash / MCP / swarm）
       │
       ├── providers.py  内部消息格式 ↔ OpenAI Chat / OpenAI Responses / Anthropic Messages
       ├── bash.py       唯一的内置工具：Git Bash / bash，可中断，超时后结束整个进程树
@@ -21,7 +23,11 @@ agent.py                agent loop + 事件总线 + 扩展加载 + 工具分发�
       ├── skills.py     读取 ~/.devagent/skills 和 .devagent/skills 下的 SKILL.md（只解析 frontmatter）
       ├── extensions/   内置扩展：危险命令确认、长输出截断、上下文压缩
       ├── plan.py       计划模式的命令白名单检查
-      └── swarm.py      Swarm 模式：并行子 Agent + 共享看板
+      ├── swarm.py      Swarm 模式：派发后台子 Agent + 管理工具
+      ├── subagents.py  后台子 Agent 注册表：状态、轨迹、追加指示、强制终止、汇报回收
+      ├── snapshot.py   自举自救：任务前后快照 + 子进程自检 + 自动回滚
+      ├── clipboard.py  Alt+V 读取剪贴板图片
+      └── ui.py         rich 渲染 + 流式输出（思考内容折叠）
 ```
 
 ### 多协议适配
@@ -110,28 +116,73 @@ MCP Server 写在 `~/.devagent/config.json` 里（仓库自带一个示范 Serve
 }
 ```
 
-交互模式下的命令：`/help`、`/model`、`/api`、`/usage`、`/clear`、`/system`、`/plan`、`/swarm`、`/exit`。
+交互模式下的命令：`/help`、`/model`、`/api`、`/usage`、`/clear`、`/system`、`/plan`、`/swarm`、`/agents`、`/agent`、`/back`、`/send`、`/kill`、`/snapshot`、`/rollback`、`/exit`。
 
 ### 计划模式
 
-`/plan on`、`/plan off`，只输入 `/plan` 则切换（`/swarm` 同理）。开启后系统提示词要求模型只调研、最后输出编号计划，
+`/plan on`、`/plan off`，只输入 `/plan` 则切换。开启后系统提示词要求模型只调研、最后输出编号计划，
 `bash` 只放行只读命令（`ls`、`cat`、`grep`、`rg`、`find`、`git status / diff / log / show` 等），管道、`;`、`&&` 连接的每一段都要在白名单里；
 引号外的 `< > ( )`（重定向、进程替换、子 shell）、命令替换、`find -exec`、`rg --pre`、`git --ext-diff` 这类会写文件或执行外部程序的写法一律拦截。
 被拦的命令不执行，原因作为工具结果交给模型。
 
 > 白名单只用来防误操作，不是安全边界：shell 语法太多，真要隔离应该用沙箱（只读文件系统、禁网）。
 
-### Swarm 模式
+### 后台子 Agent（swarm）
 
-`/swarm on` 之后模型多一个 `swarm` 工具：`workers` 是 `[{name, brief}]` 数组（JSON 字符串也认），可选 `verifier`。
-每个 worker 是新建的 `Agent`，有自己的对话历史，并行运行，步数上限 30，拿不到 `swarm`（不能套娃）；全部结束后汇报拼成"共享看板"返回主 Agent，
-给了 `verifier` 再由它核对一遍。
+`/swarm on` 之后，主 Agent 多出四个工具：
 
-子 Agent 继承主 Agent 的约束：
-- 同样加载扩展，危险命令确认、输出截断、上下文压缩都生效；多个 worker 的确认提示加锁排队
-- 主 Agent 在计划模式时，worker 也只读
-- Ctrl+C 时置位 cancel 事件并打断所有 worker 线程，正在跑的命令一起杀掉；是否结束看每个 worker 自己置位的 `Event`，
-  不用 `Thread.is_alive()`（线程在 `join` 中被中断后它可能误报）
+| 工具 | 作用 |
+|---|---|
+| `swarm` | 派发 1～8 个后台 worker，可带一个 verifier；立刻返回，不阻塞 |
+| `agent_status` | 谁在跑、跑到第几步、正在执行什么命令 |
+| `agent_send` | 给某个子 Agent 追加指示，下一步生效（正在跑的那一步不打断） |
+| `agent_kill` | 强制终止一个或全部 |
+
+子 Agent 是普通 Agent：独立对话历史、独立 provider，看不到父会话，只能看到 brief；危险命令确认、输出截断、
+上下文压缩照常生效；不能再开子 Agent。步数上限跟主 Agent 一致——交互模式不限（人就是监督者），无人值守 90 步。
+
+子 Agent 完成时，汇报作为一条 user 消息插回主会话。主任务已经结束时，输入框会**自动续一轮**把汇报交给模型，
+不用用户再说一句话（和 opencode 的 idle 汇报、Crush 的后台派发一样）。
+
+人在终端里：
+
+- 输入框上方常驻面板显示运行中的子 Agent：名字、第几步、耗时、正在执行的命令
+- `/agents` 列出全部；`/agent <名字>` 查看详情并**进入它的对话窗口**，之后输入的文字直接发给它；`/back` 返回
+- `/kill <名字|all>` 强制终止。Ctrl+C 只中断主任务，后台子 Agent 继续跑完再汇报
+- 无人值守（单任务 / 管道）自动用前台模式：阻塞等完，把汇报拼成看板返回
+
+### 自举自救
+
+改自己最容易出的事故是"改完起不来，下次启动直接崩"。三层防护：
+
+1. **任务前快照**：每个任务开始前把 `devagent/` 包复制到 `~/.devagent/snapshots/<时间>-task`，最多留 20 份
+2. **任务后自检**：在独立子进程里 import 一遍所有模块（测的是改完的文件，不是当前进程里的缓存）；失败且源码确实
+   变过，自动回滚到任务开始前的状态，并把错误输出给用户
+3. **启动自检**：`devagent` 的入口是 `boot.py` 而不是 `cli.py`，它在 import 之前先自检；起不来就用
+   `~/.devagent/snapshots/last_good` 恢复再启动
+
+因为 Python 的模块在启动时就加载完了，**改坏不会影响当前会话**，所以 `/rollback` 在会话里就能把文件救回来，
+重启即可。快照只覆盖 devagent 包本身；git 仍然是最外层的兜底。
+
+```bash
+devagent --rollback          # 列出快照
+devagent --rollback <id>     # 恢复指定快照
+devagent --self-check        # 只自检
+devagent --no-recover        # 自检失败时不要自动回滚（调试用）
+```
+
+### 流式输出与思考折叠
+
+交互模式下主 Agent 的回答边收边打（Chat 协议）。模型的思考内容（DeepSeek 等网关的 `reasoning_content`）不逐字
+铺屏，也不进对话历史——历史里留着它会破坏缓存前缀——只在这一步结束时显示一行「思考 N 字（已折叠）」加开头几个字。
+子 Agent 和无人值守模式不流式，避免多个线程抢同一个终端。
+
+部分网关会把整段回答放在一个 chunk 里返回，这种网关下看不到逐字效果，但解析和拼接走的是同一套代码。
+
+### 粘贴图片
+
+输入框里按 **Alt+V** 把剪贴板里的图片粘进来：存成临时 PNG，插入 `[image: 路径]`，发送时读成图片块，三种协议
+各自翻译。Windows 用 Pillow（`pip install pillow`），没装就用 PowerShell；Linux 用 `wl-paste` 或 `xclip`。
 
 ## License
 

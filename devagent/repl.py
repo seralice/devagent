@@ -30,7 +30,7 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.styles import Style
 from rich.text import Text
 
-from devagent import ui
+from devagent import clipboard, ui
 from devagent.commands import COMMANDS, run_command
 from devagent.config import HOME_DIR
 
@@ -49,6 +49,10 @@ STYLE = Style.from_dict({
     "status.key": f"{ui.TEXT} bold",
     "status.busy": ui.PRIMARY,
     "status.warn": f"{ui.ORANGE} bold",
+    "panel": ui.MUTED,
+    "panel.name": f"{ui.CYAN} bold",
+    "panel.label": ui.BORDER,
+    "focus.bar": f"bg:{ui.BG_ELEMENT} {ui.CYAN} bold",
     "completion-menu": f"bg:{ui.BG_PANEL} {ui.TEXT}",
     "completion-menu.completion.current": f"bg:{ui.BG_ELEMENT} {ui.PRIMARY} bold",
     "completion-menu.meta.completion": f"bg:{ui.BG_PANEL} {ui.MUTED}",
@@ -75,6 +79,9 @@ class Repl:
         self.busy_since = None      # 不为 None 时，状态行显示转圈和计时
         self.pending_ask = None     # 扩展在等用户回答 y/N 时：(Event, 存答案的 dict)
         self.last_ctrl_c = 0.0      # 上一次在空闲时按 Ctrl+C 的时间，用来判断"连按两次退出"
+        self.focus = None           # 不为 None 时，输入的文字发给这个后台子 Agent（/agent <名字> 进入）
+        self.wake_rounds = 0        # 自动续轮次数，防止子 Agent 反复汇报把终端刷爆
+        agent.repl = self           # 斜杠命令（/agents、/agent）要读焦点状态
 
         self.buffer = Buffer(multiline=True, history=FileHistory(str(HOME_DIR / "history")),
                              completer=CommandCompleter(), complete_while_typing=True,
@@ -110,11 +117,37 @@ class Repl:
         ])
         # 补全菜单排在输入框上方（而不是浮在光标下面），不会挡住状态行
         menu = ConditionalContainer(CompletionsMenu(max_height=8), filter=Condition(lambda: self.buffer.complete_state is not None))
+        panel = ConditionalContainer(Window(FormattedTextControl(self.panel_text), height=Dimension(min=1, max=4)),
+                                     filter=Condition(self.has_agents))
         status = VSplit([Window(FormattedTextControl(self.status_left), height=1),
                          Window(FormattedTextControl(self.status_right), height=1, align=WindowAlign.RIGHT)])
-        return Layout(HSplit([menu, box, status]), focused_element=input_row)
+        return Layout(HSplit([menu, panel, box, status]), focused_element=input_row)
+
+    def has_agents(self):
+        return bool(self.agent.subagents and self.agent.subagents.active())
+
+    def panel_text(self):
+        """输入框上方常驻的小面板：运行中的子 Agent 一行一个，显示步数、耗时和正在执行的命令。"""
+        rows = []
+        active = self.agent.subagents.active()
+        for s in active[:3]:
+            frame = SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
+            rows.append(("class:panel", f"  {frame} "))
+            rows.append(("class:panel.name", f"{s.name} "))
+            rows.append(("class:panel", f"{s.step_text()} · {s.elapsed():.0f}s"))
+            if s.last_action:
+                rows.append(("class:panel", f" · {s.last_action[:52]}"))
+            rows.append(("class:panel", chr(10)))
+        extra = len(active) - 3
+        if extra > 0:
+            rows.append(("class:panel", f"  … 还有 {extra} 个（/agents 查看）" + chr(10)))
+        return rows
 
     def placeholder_text(self):
+        if self.focus is not None:
+            if self.focus.status in ("完成", "出错", "已终止"):
+                return f"子 Agent {self.focus.name} 已{self.focus.status}，/back 返回主 Agent"
+            return f"发给子 Agent {self.focus.name}（/back 返回主 Agent）"
         if self.pending_ask:
             return "输入 y 确认，其他任意内容拒绝"
         if self.busy():
@@ -123,7 +156,10 @@ class Repl:
 
     def meta_text(self):
         a = self.agent
-        return [("class:meta.mode", a.config["api"]), ("class:meta", f" · {a.config['model']}")]
+        rows = [("class:meta.mode", a.config["api"]), ("class:meta", f" · {a.config['model']}")]
+        if self.focus is not None:
+            rows += [("class:meta", " · "), ("class:focus.bar", f" ⇢ {self.focus.name} ")]
+        return rows
 
     def status_left(self):
         if self.time_to_exit():
@@ -135,6 +171,11 @@ class Repl:
         if self.busy():
             return [("class:status.busy", " ● 执行命令中"), ("class:status", " · "), ("class:status.key", "ctrl+c"),
                     ("class:status", " 中断")]
+        if self.has_agents():
+            n = len(self.agent.subagents.active())
+            return [("class:status.busy", f" ● 子 Agent {n} 个运行中"), ("class:status", " · "),
+                    ("class:status.key", "/agents"), ("class:status", " 查看 · "),
+                    ("class:status.key", "/kill all"), ("class:status", " 终止")]
         return [("class:status", " "), ("class:status.key", "enter"), ("class:status", " 发送 · "),
                 ("class:status.key", "\\ enter"), ("class:status", " 换行 · "),
                 ("class:status.key", "/"), ("class:status", " 命令")]
@@ -178,6 +219,17 @@ class Repl:
             else:
                 self.last_ctrl_c = time.monotonic()
 
+        @kb.add("escape", "v")
+        def _(event):
+            """Alt+V：把剪贴板里的图片粘进输入框。存成临时 PNG，插入 [image: 路径]，
+            发送时 agent.parse_user_content 会读成图片块，三种协议各自翻译。"""
+            path = clipboard.image_from_clipboard()
+            if not path:
+                ui.error("剪贴板里没有图片（或没有安装 Pillow）")
+                return
+            event.current_buffer.insert_text(f"[image: {path}] ")
+            ui.info(f"已粘贴图片：{path}")
+
         @kb.add("c-d")
         def _(event):
             if not self.buffer.text:
@@ -193,6 +245,15 @@ class Repl:
             self.answer_ask(text)
         elif not text:
             pass
+        elif self.focus is not None and not text.startswith("/"):
+            # 进入子 Agent 的"对话窗口"后，普通文字直接发给它，主 Agent 不参与
+            sub = self.focus
+            if sub.send(text):
+                ui.info(f"已发给 {sub.name}（下一步生效）：{text}", label="")
+            else:
+                ui.error(f"{sub.name} 已经结束（{sub.status}），/back 返回主 Agent")
+                self.focus = None
+            self.app.invalidate()
         elif self.busy():
             return True  # 任务还没结束，保留输入框里的内容，不用重打
         elif text.startswith("/"):
@@ -217,7 +278,20 @@ class Repl:
 
         def target():
             try:
-                self.run_one(self.agent, text)
+                self.wake_rounds = 0
+                current = text
+                while True:
+                    self.run_one(self.agent, current)
+                    # 主任务结束后，如果后台子 Agent 还有没送达的汇报，自动续一轮把它们交回模型。
+                    # 不续的话，用户得再随便说一句话才能看到汇报（opencode / Crush 也是自动唤醒的）。
+                    if not self.agent.pending_reports() or self.agent.max_steps is not None:
+                        break
+                    if self.wake_rounds >= 8:
+                        ui.info("子 Agent 还有未送达的汇报，直接输入任意内容继续")
+                        break
+                    self.wake_rounds += 1
+                    ui.info("收到后台子 Agent 汇报，自动继续本轮", label="")
+                    current = None  # 不追加用户消息，只投递汇报
             finally:
                 done.set()
 
@@ -231,7 +305,7 @@ class Repl:
         if ident is None:
             return
         ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), ctypes.py_object(KeyboardInterrupt))
-        ui.info("正在中断…")
+        ui.info("正在中断…" + ("（后台子 Agent 仍在运行，/kill all 可全部终止）" if self.has_agents() else ""))
 
     # ---------- 给 ui 用的两个钩子（在后台线程里被调用） ----------
 

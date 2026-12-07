@@ -75,7 +75,8 @@ class ChatProvider:
         from openai import OpenAI
         self.client, self.model = OpenAI(base_url=base_url, api_key=api_key), model
 
-    def complete(self, system, messages, tools, allow_tools=True):
+    def _request(self, system, messages, tools, allow_tools):
+        """内部格式 → Chat Completions 请求参数。complete 和 stream 共用，两边的请求前缀完全一致，缓存能命中。"""
         wire = [{"role": "system", "content": system}]
         for m in messages:
             if m["role"] == "assistant":
@@ -88,15 +89,62 @@ class ChatProvider:
             else:
                 wire.append({"role": "user", "content": to_chat_content(m["content"])})
         specs = [{"type": "function", "function": t} for t in tools]
+        return dict(model=self.model, messages=wire, tools=specs,
+                    tool_choice="auto" if allow_tools else "none")
 
-        resp = self.client.chat.completions.create(model=self.model, messages=wire, tools=specs,
-                                                   tool_choice="auto" if allow_tools else "none")
+    def complete(self, system, messages, tools, allow_tools=True):
+        resp = self.client.chat.completions.create(**self._request(system, messages, tools, allow_tools))
         reply, u = resp.choices[0].message, resp.usage
         usage = make_usage(u.prompt_tokens, u.completion_tokens,
                            getattr(u.prompt_tokens_details, "cached_tokens", 0)) if u else make_usage()
         return {"role": "assistant", "text": reply.content or "", "usage": usage,
                 "tool_calls": [{"id": c.id, "name": c.function.name, "args": parse_args(c.function.arguments)}
                                for c in reply.tool_calls or []]}
+
+
+    def stream(self, system, messages, tools, allow_tools, sink):
+        """流式版本：边收边把文字交给 sink，返回和 complete 一样的内部格式消息。
+
+        reasoning_content / reasoning 是 DeepSeek 等网关放的思考内容（不属于 OpenAI 官方字段，
+        SDK 会收进 model_extra），只交给 sink 折叠显示，不进对话历史——历史里保留它会破坏缓存前缀，
+        而且 Anthropic 协议也没有对应字段可转。
+
+        tool_calls 在流里是按 index 分片的：id / name 一般只在第一片出现，arguments 会分很多片，
+        所以要按 index 拼起来，不能指望一次拿到完整 JSON。
+        """
+        req = self._request(system, messages, tools, allow_tools)
+        try:
+            resp = self.client.chat.completions.create(**req, stream=True, stream_options={"include_usage": True})
+        except Exception:
+            # 部分网关不认 stream_options，退回不带 usage 的普通流（用量记 0，不影响对话）
+            resp = self.client.chat.completions.create(**req, stream=True)
+
+        text, usage = [], make_usage()
+        pending = {}  # index -> {"id", "name", "arguments"}
+        for chunk in resp:
+            if getattr(chunk, "usage", None):
+                u = chunk.usage
+                usage = make_usage(u.prompt_tokens, u.completion_tokens,
+                                   getattr(u.prompt_tokens_details, "cached_tokens", 0))
+            for choice in chunk.choices or []:
+                delta = choice.delta
+                reasoning = reasoning_delta(delta)
+                if reasoning:
+                    sink.reasoning(reasoning)
+                if getattr(delta, "content", None):
+                    text.append(delta.content)
+                    sink.text(delta.content)
+                for part in getattr(delta, "tool_calls", None) or []:
+                    slot = pending.setdefault(part.index, {"id": "", "name": "", "arguments": []})
+                    if part.id:
+                        slot["id"] = part.id
+                    if part.function:
+                        slot["name"] = part.function.name or slot["name"]
+                        if part.function.arguments:
+                            slot["arguments"].append(part.function.arguments)
+        calls = [{"id": v["id"], "name": v["name"], "args": parse_args("".join(v["arguments"]))}
+                 for _, v in sorted(pending.items()) if v["name"]]
+        return {"role": "assistant", "text": "".join(text), "tool_calls": calls, "usage": usage}
 
 
 class ResponsesProvider:
@@ -182,6 +230,17 @@ class AnthropicProvider:
         return {"role": "assistant", "usage": usage,
                 "text": "".join(b.text for b in resp.content if b.type == "text"),
                 "tool_calls": [{"id": b.id, "name": b.name, "args": b.input} for b in resp.content if b.type == "tool_use"]}
+
+
+def reasoning_delta(delta):
+    """取思考内容的增量。不同网关字段名不一样：DeepSeek 用 reasoning_content，部分用 reasoning。
+    openai SDK 把未声明的字段放进 model_extra，所以两处都要找。"""
+    extra = getattr(delta, "model_extra", None) or {}
+    for name in ("reasoning_content", "reasoning"):
+        value = getattr(delta, name, None) or extra.get(name)
+        if isinstance(value, str) and value:
+            return value
+    return ""
 
 
 PROVIDERS = {"chat": ChatProvider, "responses": ResponsesProvider, "anthropic": AnthropicProvider}
