@@ -241,6 +241,7 @@ def banner_renderable(agent):
         + Text("只有一个 bash 工具的自举 Agent", MUTED),
         Text(),
         row("/help", "查看所有命令"),
+        row("/resume", "找回之前的会话"),
         row("/model", "切换模型"),
         row("↑ ↓", "翻输入历史"),
         row("Ctrl+C", "中断任务；空输入时连按两次退出"),

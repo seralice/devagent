@@ -3,6 +3,7 @@ import sys
 import time
 from pathlib import Path
 
+from devagent import session as session_store
 from devagent import snapshot, ui
 from devagent.agent import MAX_STEPS, Agent
 from devagent.commands import run_command
@@ -42,6 +43,12 @@ def main():
     GUARD = snapshot.Guard(ui)
 
     agent = Agent(config, Path.cwd())
+    # 每个进程开一个新会话：/clear 和下次启动都换 id，旧会话不会被覆盖
+    agent.session = session_store.create(Path.cwd(), config["api"], config["model"])
+    try:
+        session_store.prune()
+    except Exception:
+        pass
     agent.mcp.load_from_config(config.get("mcp_servers", {}))
     agent.load_extensions()
     agent.emit("session_start")

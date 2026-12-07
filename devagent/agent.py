@@ -118,6 +118,8 @@ class Agent:
         self.trace_sink = None    # 子 Agent 的界面回调：(kind, text) -> None
         self.step_sink = None     # 子 Agent 每进入一步的回调：(step) -> None
         self.stream_sink = None   # 流式输出回调对象（见 ui.Stream），无人值守 / 子 Agent 时为 None
+        self.session = None              # session.Session；None 表示不落盘（测试、子 Agent）
+        self._session_error = False
         self.last_streamed = False       # 这一步调用模型时是否流式输出（决定最后要不要再渲染一遍回答）
         self.last_answer_streamed = False
         self.last_action = ""
@@ -138,6 +140,35 @@ class Agent:
         """记一条轨迹（命令、输出、说明），子 Agent 由 subagents.Manager 收集。"""
         if self.trace_sink:
             self.trace_sink(kind, text)
+
+    # ---------- 会话落盘 ----------
+
+    def save_session(self):
+        """把当前对话整份写盘。测试里没有 session 就什么都不做；写失败只提示一次，不影响任务。"""
+        if self.session is None:
+            return
+        try:
+            self.session.save(self.messages, self.usage, self.context_tokens,
+                              self.config["api"], self.config["model"])
+        except Exception as e:
+            if not self._session_error:
+                self._session_error = True
+                ui.error(f"[会话保存失败，后续不再提示] {e!r}")
+
+    def resume_session(self, session):
+        """把一个会话装回来：对话历史、用量、上下文大小，以及当时用的协议和模型。"""
+        self.messages = list(session.messages)
+        self.session = session
+        meta = session.meta
+        self.context_tokens = meta.get("context_tokens", 0) or 0
+        usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+        usage.update(meta.get("usage") or {})
+        self.usage = usage
+        if meta.get("api") or meta.get("model"):
+            try:
+                self.switch_model(api=meta.get("api") or None, model=meta.get("model") or None)
+            except ValueError:
+                pass  # 会话里记的协议已经不支持了，保持当前配置
 
     def collect_reports(self):
         """把后台子 Agent 的汇报作为 user 消息插进对话。只在步骤边界调用，避免打断工具批次。"""
@@ -287,6 +318,7 @@ class Agent:
         system = self.build_system()
         if task is not None:
             self.messages.append({"role": "user", "content": parse_user_content(task, self.cwd)})
+            self.save_session()  # 先存一份：任务中途被杀，至少能 /resume 回来
 
         answer, answer_streamed = None, False
         for step in itertools.count() if self.max_steps is None else range(self.max_steps):
@@ -299,6 +331,7 @@ class Agent:
             self.emit("turn_start", step)
             reply = self.call_model(system)
             self.messages.append(reply)
+            self.save_session()
             if not reply["tool_calls"]:
                 answer, answer_streamed = reply["text"], self.last_streamed
                 break
@@ -317,12 +350,14 @@ class Agent:
                 self.note("output", ui.first_line(output))
                 ui.output(output, self.label)
                 self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
+            self.save_session()  # 一步的工具结果都写完了再存，减少写盘次数
 
         if answer is None:
             self.check_cancel()
             answer = self.summarize(system)
             answer_streamed = self.last_streamed
         self.last_answer_streamed = answer_streamed
+        self.save_session()
         self.emit("agent_end", answer)
         return answer
 
@@ -360,3 +395,4 @@ class Agent:
         for call in last["tool_calls"]:
             if call["id"] not in done:
                 self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": "（被用户中断，未执行）"})
+        self.save_session()

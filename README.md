@@ -26,6 +26,7 @@ agent.py                agent loop + 事件总线 + 扩展加载 + 工具分发�
       ├── swarm.py      Swarm 模式：派发后台子 Agent + 管理工具
       ├── subagents.py  后台子 Agent 注册表：状态、轨迹、追加指示、强制终止、汇报回收
       ├── snapshot.py   自举自救：任务前后快照 + 子进程自检 + 自动回滚
+      ├── session.py    会话落盘：每个会话一个 id，/resume 找回
       ├── clipboard.py  Alt+V 读取剪贴板图片
       └── ui.py         rich 渲染 + 流式输出（思考内容折叠）
 ```
@@ -116,7 +117,7 @@ MCP Server 写在 `~/.devagent/config.json` 里（仓库自带一个示范 Serve
 }
 ```
 
-交互模式下的命令：`/help`、`/model`、`/api`、`/usage`、`/clear`、`/system`、`/plan`、`/swarm`、`/agents`、`/agent`、`/back`、`/send`、`/kill`、`/snapshot`、`/rollback`、`/exit`。
+交互模式下的命令：`/help`、`/model`、`/api`、`/usage`、`/clear`、`/session`、`/resume`、`/system`、`/plan`、`/swarm`、`/agents`、`/agent`、`/back`、`/send`、`/kill`、`/snapshot`、`/rollback`、`/exit`。
 
 ### 计划模式
 
@@ -141,8 +142,8 @@ MCP Server 写在 `~/.devagent/config.json` 里（仓库自带一个示范 Serve
 子 Agent 是普通 Agent：独立对话历史、独立 provider，看不到父会话，只能看到 brief；危险命令确认、输出截断、
 上下文压缩照常生效；不能再开子 Agent。步数上限跟主 Agent 一致——交互模式不限（人就是监督者），无人值守 90 步。
 
-子 Agent 完成时，汇报作为一条 user 消息插回主会话。主任务已经结束时，输入框会**自动续一轮**把汇报交给模型，
-不用用户再说一句话（和 opencode 的 idle 汇报、Crush 的后台派发一样）。
+子 Agent 完成时，汇报作为一条 user 消息插回主会话。主任务已经结束时，输入框会**自动续一轮**把汇报交给模型；
+再晚到的汇报由常驻观察线程叫醒（对应 Antigravity `/swarm` 用 Stop Hook 解决的"丢失唤醒"问题）。
 
 人在终端里：
 
@@ -183,6 +184,24 @@ devagent --no-recover        # 自检失败时不要自动回滚（调试用）
 
 输入框里按 **Alt+V** 把剪贴板里的图片粘进来：存成临时 PNG，插入 `[image: 路径]`，发送时读成图片块，三种协议
 各自翻译。Windows 用 Pillow（`pip install pillow`），没装就用 PowerShell；Linux 用 `wl-paste` 或 `xclip`。
+
+### 会话持久化
+
+对话不再只存在内存里。每次启动开一个新会话，目录在 `~/.devagent/sessions/<id>/`：
+
+```
+<id>/meta.json      创建 / 更新时间、目录、协议、模型、标题、条数、用量
+<id>/messages.json  内部消息格式的完整历史（换协议也能读）
+```
+
+- 每步（模型回复、工具结果）结束后整份覆盖，先写 `.tmp` 再 `os.replace`，进程被杀不会留下坏文件
+- `/clear` **新开一个会话**，而不是清空内存继续写同一个文件——第二轮自举评测里会话功能被打回，
+  就是因为旧对话被新对话覆盖了
+- `/session` 看当前会话的 id、路径、条数；`/resume` 列出最近会话，`/resume <序号|id 前缀>` 恢复
+  （前缀撞到多个会列出候选）
+- 恢复会带回对话历史、用量、上下文大小，以及当时用的协议和模型；原会话在别的目录打开的会提示一句
+
+会话只存对话，不存进程状态：恢复之后 bash 仍然在**当前**目录执行，这一点和 Claude Code 的 `--resume` 一致。
 
 ## License
 

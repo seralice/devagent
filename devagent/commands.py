@@ -1,4 +1,5 @@
 """斜杠命令：以 / 开头的输入不发给模型，由这里处理。每个命令是一个函数 fn(agent, arg)，arg 是命令后面的文字。"""
+from devagent import session as session_store
 from devagent import snapshot, ui
 from devagent.subagents import RUNNING, WAITING
 from devagent.prompt import build_system_prompt
@@ -47,9 +48,62 @@ def cmd_usage(agent, arg):
 
 
 def cmd_clear(agent, arg):
+    """新开一个会话，而不是清空内存继续写同一个文件——旧会话要能 /resume 回来。"""
+    old = agent.session.id if agent.session else "（未落盘）"
     agent.messages.clear()
     agent.context_tokens = 0
-    ui.info("已清空对话历史")
+    agent.usage = {k: 0 for k in agent.usage}
+    agent.session = session_store.create(agent.cwd, agent.config["api"], agent.config["model"])
+    ui.info(f"已新开会话 {agent.session.id}（原会话 {old} 仍可用 /resume 找回）")
+
+
+def cmd_session(agent, arg):
+    if agent.session is None:
+        ui.info("当前会话没有落盘（测试模式或子 Agent）")
+        return
+    meta = agent.session.meta
+    ui.plain(f"会话：{agent.session.id}")
+    ui.plain(f"目录：{agent.session.folder.as_posix()}")
+    ui.plain(f"创建：{meta.get('created', '-')}    更新：{meta.get('updated', '-')}")
+    ui.plain(f"消息：{len(agent.messages)} 条    模型：{agent.config['api']} · {agent.config['model']}")
+    ui.info("/resume 列出最近的会话，/resume <序号|id> 恢复")
+
+
+def cmd_resume(agent, arg):
+    target = arg.strip()
+    recent = session_store.list_recent()
+    if not target:
+        if not recent:
+            ui.info("还没有保存过会话")
+            return
+        for i, meta in enumerate(recent, 1):
+            current = "  ← 当前" if agent.session and meta.get("id") == agent.session.id else ""
+            ui.plain(f"{i:>2}. {meta.get('id', '?')}  {meta.get('updated', '')}  "
+                     f"{meta.get('count', 0)} 条  {meta.get('title', '')}{current}")
+        ui.info("用法：/resume <序号|id 前缀>")
+        return
+
+    sid = recent[int(target) - 1]["id"] if target.isdigit() and 0 < int(target) <= len(recent) else target
+    if agent.session and agent.session.id == sid:
+        ui.info("已经是当前会话了")
+        return
+    loaded = session_store.load(sid)
+    if loaded is None:
+        # 前缀可能撞到好几个（同一秒前后开的两场），这时把候选列出来，比只说"找不到"有用
+        matches = [m for m in recent if str(m.get("id", "")).startswith(target)]
+        if len(matches) > 1:
+            ui.error(f"{target} 匹配到 {len(matches)} 个会话，写长一点：")
+            for m in matches:
+                ui.plain(f"  {m['id']}  {m.get('title', '')}")
+        else:
+            ui.error(f"找不到会话 {target}（/resume 可查看列表）")
+        return
+    if agent.session:
+        agent.save_session()  # 先把当前会话存好再切走
+    agent.resume_session(loaded)
+    ui.info(f"已恢复会话 {loaded.id}（{len(agent.messages)} 条消息，{loaded.meta.get('cwd', '')}）")
+    if loaded.meta.get("cwd") and str(agent.cwd) != loaded.meta["cwd"]:
+        ui.info(f"注意：原会话在 {loaded.meta['cwd']} 打开，当前目录是 {agent.cwd}，bash 仍在当前目录执行")
 
 
 # 运行时开关：/plan、/swarm。不带参数时切换，on / off 显式设置
@@ -190,7 +244,9 @@ COMMANDS = {
     "/model": (cmd_model, "查看或切换模型，例：/model gpt-4o"),
     "/api": (cmd_api, "切换协议：chat / responses / anthropic"),
     "/usage": (cmd_usage, "查看本次会话的 token 和缓存统计"),
-    "/clear": (cmd_clear, "清空对话历史，开始新话题"),
+    "/clear": (cmd_clear, "新开一个会话，旧会话保留可用 /resume 找回"),
+    "/session": (cmd_session, "当前会话的 id、路径和消息数"),
+    "/resume": (cmd_resume, "列出或恢复之前的会话：/resume <序号|id>"),
     "/system": (cmd_system, "查看当前的系统提示词"),
     "/plan": (cmd_plan, "计划模式开关：/plan on | /plan off，不带参数则切换"),
     "/swarm": (cmd_swarm, "Swarm 模式开关：/swarm on | /swarm off，不带参数则切换"),
