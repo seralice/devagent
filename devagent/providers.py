@@ -2,14 +2,23 @@
 
 主循环只认内部格式，换协议、换模型时历史不用改：
     {"role": "user", "content": "..."}
-    {"role": "assistant", "text": "...", "tool_calls": [{"id": "...", "name": "bash", "args": {...}}], "usage": {...}}
+    {"role": "assistant", "text": "...", "tool_calls": [{"id": "...", "name": "bash", "args": {...}}], "usage": {...},
+     "reasoning": {"api": "chat", "model": "...", ...}}   # 可选：思考内容，见下
     {"role": "tool", "tool_call_id": "...", "content": "..."}
 工具定义也用内部格式：{"name": ..., "description": ..., "parameters": JSON Schema}。
 
 每个 Provider 只有一个方法 complete(system, messages, tools, allow_tools=True)，返回一条内部格式的 assistant 消息。
 allow_tools=False 时工具定义照常发送（请求前缀不变，缓存能命中），但用 tool_choice 禁止模型调用。
 usage 统一成 4 个数：input（本次请求的全部输入，含缓存部分）、output、cache_read（命中缓存）、cache_write（写入缓存）。
+
+思考内容（reasoning）三家都要求回传，但格式互不相通，所以各存各的原样数据，只回传给"同协议 + 同模型"：
+    chat       DeepSeek 等的 reasoning_content 明文。带 tools 的请求必须完整回传，否则 400
+    anthropic  回复的全部 content 块（含带 signature 的 thinking 块），按原顺序原样回传
+    responses  回复的全部 output item（含带 encrypted_content 的 reasoning item），按原顺序原样回传
+换了协议或模型就不传：signature / 加密内容只对产生它的模型有效，其余字段照常转换，历史仍然不用改。
+原样回传时请求前缀不变，不影响缓存。
 """
+import copy
 import json
 
 
@@ -24,6 +33,22 @@ def parse_args(raw):
 def make_usage(input=0, output=0, cache_read=0, cache_write=0):
     # 各家网关经常把没有的字段返回成 None
     return {"input": input or 0, "output": output or 0, "cache_read": cache_read or 0, "cache_write": cache_write or 0}
+
+
+def assistant(text, calls, usage, reasoning=None):
+    """组装内部格式的 assistant 消息；没有思考内容时不带 reasoning 键。"""
+    msg = {"role": "assistant", "text": text, "tool_calls": calls, "usage": usage}
+    if reasoning:
+        msg["reasoning"] = reasoning
+    return msg
+
+
+def replayable(message, api, model):
+    """取出能原样回传给当前协议和模型的思考内容，不能回传时返回 None。"""
+    r = message.get("reasoning")
+    if r and r.get("api") == api and r.get("model") == model:
+        return r
+    return None
 
 
 # 用户消息的内容有两种：纯字符串，或者 block 列表。block 只有两种，三种协议各自翻译：
@@ -83,7 +108,11 @@ class ChatProvider:
                 calls = [{"id": c["id"], "type": "function",
                           "function": {"name": c["name"], "arguments": json.dumps(c["args"], ensure_ascii=False)}}
                          for c in m["tool_calls"]]
-                wire.append({"role": "assistant", "content": m["text"] or None, **({"tool_calls": calls} if calls else {})})
+                msg = {"role": "assistant", "content": m["text"] or None, **({"tool_calls": calls} if calls else {})}
+                r = replayable(m, "chat", self.model)
+                if r:
+                    msg[r["field"]] = r["data"]  # 用网关返回时的字段名送回去
+                wire.append(msg)
             elif m["role"] == "tool":
                 wire.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]})
             else:
@@ -97,17 +126,20 @@ class ChatProvider:
         reply, u = resp.choices[0].message, resp.usage
         usage = make_usage(u.prompt_tokens, u.completion_tokens,
                            getattr(u.prompt_tokens_details, "cached_tokens", 0)) if u else make_usage()
-        return {"role": "assistant", "text": reply.content or "", "usage": usage,
-                "tool_calls": [{"id": c.id, "name": c.function.name, "args": parse_args(c.function.arguments)}
-                               for c in reply.tool_calls or []]}
+        calls = [{"id": c.id, "name": c.function.name, "args": parse_args(c.function.arguments)}
+                 for c in reply.tool_calls or []]
+        field, thought = reasoning_field(reply)
+        return assistant(reply.content or "", calls, usage, self._reasoning(field, thought))
+
+    def _reasoning(self, field, thought):
+        return {"api": "chat", "model": self.model, "field": field, "data": thought} if thought else None
 
 
     def stream(self, system, messages, tools, allow_tools, sink):
         """流式版本：边收边把文字交给 sink，返回和 complete 一样的内部格式消息。
 
         reasoning_content / reasoning 是 DeepSeek 等网关放的思考内容（不属于 OpenAI 官方字段，
-        SDK 会收进 model_extra），只交给 sink 折叠显示，不进对话历史——历史里保留它会破坏缓存前缀，
-        而且 Anthropic 协议也没有对应字段可转。
+        SDK 会收进 model_extra）：一边交给 sink 折叠显示，一边拼起来存进消息，下一轮原样回传。
 
         tool_calls 在流里是按 index 分片的：id / name 一般只在第一片出现，arguments 会分很多片，
         所以要按 index 拼起来，不能指望一次拿到完整 JSON。
@@ -119,7 +151,7 @@ class ChatProvider:
             # 部分网关不认 stream_options，退回不带 usage 的普通流（用量记 0，不影响对话）
             resp = self.client.chat.completions.create(**req, stream=True)
 
-        text, usage = [], make_usage()
+        text, thought, field, usage = [], [], "", make_usage()
         pending = {}  # index -> {"id", "name", "arguments"}
         for chunk in resp:
             if getattr(chunk, "usage", None):
@@ -128,8 +160,10 @@ class ChatProvider:
                                    getattr(u.prompt_tokens_details, "cached_tokens", 0))
             for choice in chunk.choices or []:
                 delta = choice.delta
-                reasoning = reasoning_delta(delta)
+                name, reasoning = reasoning_field(delta)
                 if reasoning:
+                    field = field or name
+                    thought.append(reasoning)
                     sink.reasoning(reasoning)
                 if getattr(delta, "content", None):
                     text.append(delta.content)
@@ -144,7 +178,7 @@ class ChatProvider:
                             slot["arguments"].append(part.function.arguments)
         calls = [{"id": v["id"], "name": v["name"], "args": parse_args("".join(v["arguments"]))}
                  for _, v in sorted(pending.items()) if v["name"]]
-        return {"role": "assistant", "text": "".join(text), "tool_calls": calls, "usage": usage}
+        return assistant("".join(text), calls, usage, self._reasoning(field, "".join(thought)))
 
 
 class ResponsesProvider:
@@ -158,6 +192,10 @@ class ResponsesProvider:
         items = []
         for m in messages:
             if m["role"] == "assistant":
+                r = replayable(m, "responses", self.model)
+                if r:
+                    items += copy.deepcopy(r["data"])
+                    continue
                 if m["text"]:
                     items.append({"role": "assistant", "content": m["text"]})
                 items += [{"type": "function_call", "call_id": c["id"], "name": c["name"],
@@ -177,7 +215,17 @@ class ResponsesProvider:
                            getattr(u.input_tokens_details, "cached_tokens", 0)) if u else make_usage()
         calls = [{"id": o.call_id, "name": o.name, "args": parse_args(o.arguments)}
                  for o in resp.output if o.type == "function_call"]
-        return {"role": "assistant", "text": resp.output_text or "", "tool_calls": calls, "usage": usage}
+        return assistant(resp.output_text or "", calls, usage, self._reasoning(resp.output))
+
+    def _reasoning(self, output):
+        """有 reasoning item 时把全部 output 原样存下（reasoning 必须和它后面的 item 一起按原顺序回传）。
+        store=False 时服务端不保存，reasoning item 缺 encrypted_content 就无法回传（会报找不到 id），这时整个不存，
+        退回按 text / tool_calls 重建（不带 id），和不支持推理的模型一样能用。"""
+        items = [o.model_dump(exclude_unset=True) for o in output]
+        thoughts = [o for o in items if o.get("type") == "reasoning"]
+        if not thoughts or not all(o.get("encrypted_content") for o in thoughts):
+            return None
+        return {"api": "responses", "model": self.model, "data": items}
 
 
 class AnthropicProvider:
@@ -197,8 +245,14 @@ class AnthropicProvider:
         wire = []
         for m in messages:
             if m["role"] == "assistant":
-                blocks = [{"type": "text", "text": m["text"]}] if m["text"] else []
-                blocks += [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["args"]} for c in m["tool_calls"]]
+                r = replayable(m, "anthropic", self.model)
+                if r:
+                    # 深拷贝：后面会往最后一个块上挂 cache_control，不能改到历史里
+                    blocks = copy.deepcopy(r["data"])
+                else:
+                    blocks = [{"type": "text", "text": m["text"]}] if m["text"] else []
+                    blocks += [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["args"]}
+                               for c in m["tool_calls"]]
                 wire.append({"role": "assistant", "content": blocks})
             elif m["role"] == "tool":
                 block = {"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": m["content"]}
@@ -227,20 +281,27 @@ class AnthropicProvider:
         # 统一成 OpenAI 口径（input 含缓存部分），命中率才能都用 cache_read / input 算
         total = (u.input_tokens or 0) if self.input_includes_cache else (u.input_tokens or 0) + read + write
         usage = make_usage(total, u.output_tokens, read, write)
-        return {"role": "assistant", "usage": usage,
-                "text": "".join(b.text for b in resp.content if b.type == "text"),
-                "tool_calls": [{"id": b.id, "name": b.name, "args": b.input} for b in resp.content if b.type == "tool_use"]}
+        return assistant("".join(b.text for b in resp.content if b.type == "text"),
+                         [{"id": b.id, "name": b.name, "args": b.input} for b in resp.content if b.type == "tool_use"],
+                         usage, self._reasoning(resp.content))
+
+    def _reasoning(self, content):
+        """新模型（Opus 5.5 等）不传 thinking 参数也会思考。有 thinking 块时把全部块按原顺序存下：
+        thinking 块可能夹在多个 tool_use 之间，只存 thinking 再拼回去会打乱顺序、签名校验失败。"""
+        if not any(b.type in ("thinking", "redacted_thinking") for b in content):
+            return None
+        return {"api": "anthropic", "model": self.model, "data": [b.model_dump(exclude_none=True) for b in content]}
 
 
-def reasoning_delta(delta):
-    """取思考内容的增量。不同网关字段名不一样：DeepSeek 用 reasoning_content，部分用 reasoning。
-    openai SDK 把未声明的字段放进 model_extra，所以两处都要找。"""
-    extra = getattr(delta, "model_extra", None) or {}
+def reasoning_field(obj):
+    """取思考内容（流式时是增量），返回 (字段名, 内容)。不同网关字段名不一样：DeepSeek 用 reasoning_content，
+    部分用 reasoning；回传时要用同一个字段名。openai SDK 把未声明的字段放进 model_extra，所以两处都要找。"""
+    extra = getattr(obj, "model_extra", None) or {}
     for name in ("reasoning_content", "reasoning"):
-        value = getattr(delta, name, None) or extra.get(name)
+        value = getattr(obj, name, None) or extra.get(name)
         if isinstance(value, str) and value:
-            return value
-    return ""
+            return name, value
+    return "", ""
 
 
 PROVIDERS = {"chat": ChatProvider, "responses": ResponsesProvider, "anthropic": AnthropicProvider}

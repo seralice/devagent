@@ -42,9 +42,17 @@ def strip_images(messages):
     return out
 
 
+def drop_reasoning(messages, apis=None):
+    """去掉消息里的思考内容。apis 为 None 时全部去掉，否则只去掉这些协议的。"""
+    return [{k: v for k, v in m.items() if k != "reasoning"}
+            if "reasoning" in m and (apis is None or m["reasoning"].get("api") in apis) else m
+            for m in messages]
+
+
 def summarize(agent, old):
-    # 转成纯文本发过去：原始消息里有 tool_use，不带 tools 参数直接发，Anthropic 会拒绝
-    text = json.dumps(strip_images(old), ensure_ascii=False)
+    # 转成纯文本发过去：原始消息里有 tool_use，不带 tools 参数直接发，Anthropic 会拒绝。
+    # 思考内容不参与总结（加密内容 / 签名对总结没用，只会撑大请求）
+    text = json.dumps(strip_images(drop_reasoning(old)), ensure_ascii=False)
     reply = agent.provider.complete("你负责压缩对话记录。", [{"role": "user", "content": SUMMARY_PROMPT + text}], [])
     agent.add_usage(reply["usage"])
     return reply["text"]
@@ -69,7 +77,10 @@ def register(agent):
         old = agent.messages[:cut]
         path = archive(agent, old)
         summary = summarize(agent, old)
-        agent.messages = [{"role": "user", "content": f"上下文已压缩，原会话存储在:{path} 摘要:{summary}"}] + agent.messages[cut:]
+        # Anthropic 的 thinking 签名绑定了产生它时的全部前文，前面换成摘要后再回传会 400，所以保留下来的消息里去掉；
+        # DeepSeek 的 reasoning_content 是明文、不校验前文，而且带 tools 时必须回传，留着
+        kept = drop_reasoning(agent.messages[cut:], apis={"anthropic"})
+        agent.messages = [{"role": "user", "content": f"上下文已压缩，原会话存储在:{path} 摘要:{summary}"}] + kept
         ui.info(f"上下文已压缩：{len(old)} 条消息 → 摘要")
 
 

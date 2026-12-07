@@ -175,7 +175,12 @@ devagent --no-recover        # 自检失败时不要自动回滚（调试用）
 ### 流式输出与思考折叠
 
 交互模式下主 Agent 的回答边收边打（Chat 协议）。模型的思考内容（DeepSeek 等网关的 `reasoning_content`）不逐字
-铺屏，也不进对话历史——历史里留着它会破坏缓存前缀——只在这一步结束时显示一行「思考 N 字（已折叠）」加开头几个字。
+铺屏，只在这一步结束时显示一行「思考 N 字（已折叠）」加开头几个字。
+
+思考内容会随回复原样存进对话历史，下一轮回传给同协议、同模型：DeepSeek 带 tools 的请求必须回传 `reasoning_content`，
+否则 400；Anthropic 新模型默认就思考，thinking 块（带 signature）要按原顺序回传；Responses 在 `store=false` 下回传
+带 `encrypted_content` 的 reasoning item。换协议或换模型时不回传（签名和加密内容只对产生它的模型有效）。原样回传不改变
+请求前缀，不影响缓存。上下文压缩时，保留下来的消息会去掉 Anthropic 的 thinking 块（签名绑定了被摘要替换掉的前文）。
 子 Agent 和无人值守模式不流式，避免多个线程抢同一个终端。
 
 部分网关会把整段回答放在一个 chunk 里返回，这种网关下看不到逐字效果，但解析和拼接走的是同一套代码。
