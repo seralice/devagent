@@ -81,6 +81,8 @@ class Repl:
         self.last_ctrl_c = 0.0      # 上一次在空闲时按 Ctrl+C 的时间，用来判断"连按两次退出"
         self.focus = None           # 不为 None 时，输入的文字发给这个后台子 Agent（/agent <名字> 进入）
         self.wake_rounds = 0        # 自动续轮次数，防止子 Agent 反复汇报把终端刷爆
+        self.waking = False         # 观察线程正在唤醒主 Agent，防止同一份汇报唤醒两次
+        self.start_lock = threading.Lock()  # 观察线程和用户可能同时发起新任务，串行化
         agent.repl = self           # 斜杠命令（/agents、/agent）要读焦点状态
 
         self.buffer = Buffer(multiline=True, history=FileHistory(str(HOME_DIR / "history")),
@@ -274,29 +276,55 @@ class Repl:
         这个线程是在 join(0.1)（见 agent.wait_interruptibly）里被 Ctrl+C 打断的，
         CPython 的线程状态锁会留下错误结果，之后 is_alive() 可能对着还在跑的线程返回 False。"""
         done = threading.Event()
-        self.worker_done = done
+        with self.start_lock:
+            if self.busy():
+                return  # 观察线程和用户撞车时，让先到的那一轮跑；剩下的一句话在输入框里等
+            self.worker_done = done
 
         def target():
             try:
-                self.wake_rounds = 0
-                current = text
-                while True:
-                    self.run_one(self.agent, current)
-                    # 主任务结束后，如果后台子 Agent 还有没送达的汇报，自动续一轮把它们交回模型。
-                    # 不续的话，用户得再随便说一句话才能看到汇报（opencode / Crush 也是自动唤醒的）。
-                    if not self.agent.pending_reports() or self.agent.max_steps is not None:
-                        break
-                    if self.wake_rounds >= 8:
-                        ui.info("子 Agent 还有未送达的汇报，直接输入任意内容继续")
-                        break
-                    self.wake_rounds += 1
-                    ui.info("收到后台子 Agent 汇报，自动继续本轮", label="")
-                    current = None  # 不追加用户消息，只投递汇报
+                self.run_rounds(text)
             finally:
                 done.set()
 
         self.worker = threading.Thread(target=target, daemon=True)
         self.worker.start()
+
+    def run_rounds(self, text):
+        """跑一轮任务；如果后台子 Agent 的汇报在回合结束后才到，自动续一轮交回模型。
+        更晚到的汇报由 watch 观察线程负责唤醒（对应 Antigravity 的 Stop Hook 防丢失唤醒）。"""
+        self.wake_rounds = 0
+        current = text
+        while True:
+            self.run_one(self.agent, current)
+            if self.agent.max_steps is not None or not self.agent.pending_reports():
+                return
+            if self.wake_rounds >= 8:
+                ui.info("子 Agent 还有未送达的汇报，直接输入任意内容继续")
+                return
+            self.wake_rounds += 1
+            ui.info("收到后台子 Agent 汇报，自动继续本轮", label="")
+            current = None  # 不追加用户消息，只投递汇报
+
+    def watch(self):
+        """常驻观察线程：主 Agent 空闲时，后台子 Agent 的汇报一到就自动开一轮。
+
+        没有它会出现"丢失唤醒"：主 Agent 的回合结束时 worker 还在跑，汇报落进收件箱，
+        但没有任何人叫醒父会话，用户得随便说一句话才能看到结果。
+        （Antigravity 用 Stop Hook 在休眠前复查黑板；我们这边没有休眠，改成空闲时轮询内存里的收件箱。）"""
+        while True:
+            time.sleep(0.4)
+            subs = self.agent.subagents
+            if not subs or not subs.has_pending() or self.waking or self.busy():
+                continue
+            self.waking = True
+            try:
+                if not self.busy() and subs.has_pending():
+                    ui.info("后台子 Agent 汇报到了，自动继续本轮", label="")
+                    self.start_task(None)
+            finally:
+                self.waking = False
+            time.sleep(0.4)  # 让刚启动的任务先占住 busy，别在同一份汇报上再唤醒一次
 
     def interrupt(self):
         """往后台线程里抛 KeyboardInterrupt。它要等线程回到 Python 代码时才生效，
@@ -343,5 +371,6 @@ class Repl:
         done.set()
 
     def run(self):
+        threading.Thread(target=self.watch, daemon=True, name="subagent-watch").start()
         with patch_stdout(raw=True):
             self.app.run()
