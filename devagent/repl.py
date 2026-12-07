@@ -18,6 +18,7 @@ from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import ANSI
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
 from prompt_toolkit.key_binding.defaults import load_key_bindings
@@ -84,6 +85,7 @@ class Repl:
         self.waking = False         # 观察线程正在唤醒主 Agent，防止同一份汇报唤醒两次
         self.start_lock = threading.Lock()  # 观察线程和用户可能同时发起新任务，串行化
         agent.repl = self           # 斜杠命令（/agents、/agent）要读焦点状态
+        self.stream = agent.stream_sink  # ui.Stream：正在生成的回答显示在输入框上方
 
         # 历史文件写不进去时 append_to_history 会抛异常，输入框就不会清空；不依赖入口是否建过目录
         HOME_DIR.mkdir(parents=True, exist_ok=True)
@@ -125,7 +127,14 @@ class Repl:
                                      filter=Condition(self.has_agents))
         status = VSplit([Window(FormattedTextControl(self.status_left), height=1),
                          Window(FormattedTextControl(self.status_right), height=1, align=WindowAlign.RIGHT)])
-        return Layout(HSplit([menu, panel, box, status]), focused_element=input_row)
+        # 正在生成的回答（见 ui.Stream）：生成完才打印到滚动区，生成中显示在这里
+        live = ConditionalContainer(Window(FormattedTextControl(self.live_text), dont_extend_height=True),
+                                    filter=Condition(lambda: self.stream is not None and self.stream.active))
+        return Layout(HSplit([menu, live, panel, box, status]), focused_element=input_row)
+
+    def live_text(self):
+        width = self.app.output.get_size().columns - 1
+        return ANSI(self.stream.live(width))
 
     def has_agents(self):
         return bool(self.agent.subagents and self.agent.subagents.active())
@@ -235,6 +244,10 @@ class Repl:
                 return
             event.current_buffer.insert_text(f"[image: {path}] ")
             ui.info(f"已粘贴图片：{path}")
+
+        @kb.add("c-o")
+        def _(event):
+            ui.show_thinking()  # 上一次的完整思考内容
 
         @kb.add("c-d")
         def _(event):

@@ -52,8 +52,10 @@ def build_system_prompt(cwd):
 - 配置里的 api_key 不要打印、不要写进输出。""",
 
         f"""# 扩展行为：写扩展
-需要改变你自己的行为时（例如拦截某类命令、改写命令输出），在 {ext_global}（全局）或 {ext_project}（当前项目）下
-写一个 Python 文件，定义 register(agent)，在里面用 agent.on("事件名", 函数) 挂钩子，下一个任务开始时生效。可用事件：
+需要改变你自己的行为时（例如拦截某类命令、改写命令输出），写一个 Python 文件放进扩展目录：
+- {ext_global}：全局，在任何目录启动都会加载。用户说"以后都…""所有项目都…"，或者扩展和具体项目无关时，放这里（默认）
+- {ext_project}：只对当前目录生效。只有规则明显只属于这个项目（例如"这个仓库禁止用 npm"）时才放这里
+文件里定义 register(agent)，在里面用 agent.on("事件名", 函数) 挂钩子，下一个任务开始时生效。可用事件：
 - before_agent_start(system)：返回新的系统提示词
 - turn_start(step)
 - tool_call(None, call)：返回字符串表示拒绝执行；call["args"]["command"] 是命令

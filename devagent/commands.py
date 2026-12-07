@@ -17,6 +17,19 @@ def cmd_system(agent, arg):
     ui.plain(build_system_prompt(agent.cwd))
 
 
+def cmd_think(agent, arg):
+    ui.show_thinking()
+
+
+def cmd_extensions(agent, arg):
+    from devagent.config import search_dirs
+    agent.load_extensions()
+    for level, f in agent.loaded_extensions:
+        ui.plain(f"{level:<4}{f.as_posix()}")
+    ext_global, ext_project = search_dirs(agent.cwd, "extensions")
+    ui.info(f"全局目录 {ext_global.as_posix()}（任何目录都加载）；项目目录 {ext_project.as_posix()}（只有这里加载）")
+
+
 def cmd_exit(agent, arg):
     raise SystemExit
 
@@ -261,6 +274,8 @@ COMMANDS = {
     "/session": (cmd_session, "当前会话的 id、路径和消息数"),
     "/resume": (cmd_resume, "列出或恢复之前的会话：/resume <序号|id>"),
     "/system": (cmd_system, "查看当前的系统提示词"),
+    "/extensions": (cmd_extensions, "列出已加载的扩展和它们来自哪一级"),
+    "/think": (cmd_think, "查看上一次的完整思考内容（也可以按 Ctrl+O）"),
     "/plan": (cmd_plan, "计划模式开关：/plan on | /plan off，不带参数则切换"),
     "/swarm": (cmd_swarm, "Swarm 模式开关：/swarm on | /swarm off，不带参数则切换"),
     "/agents": (cmd_agents, "列出所有子 Agent 和进度"),

@@ -123,6 +123,7 @@ class Agent:
         self.last_streamed = False       # 这一步调用模型时是否流式输出（决定最后要不要再渲染一遍回答）
         self.last_answer_streamed = False
         self.last_action = ""
+        self.loaded_extensions = []
 
     def switch_model(self, api=None, model=None, effort=None):
         """换协议、模型或思考强度：只重建 provider。对话历史是内部格式，不用改。协议名不对时抛 ValueError，原配置不变。"""
@@ -208,7 +209,9 @@ class Agent:
     def load_extensions(self):
         """清空钩子后重新加载所有扩展，模型新写的扩展不用重启就能生效。"""
         self.handlers.clear()
-        for d in [BUILTIN_EXTENSIONS, *search_dirs(self.cwd, "extensions")]:
+        self.loaded_extensions = []  # [(级别, 路径)]，/extensions 查看
+        levels = ["内置", "全局", "项目"]
+        for level, d in zip(levels, [BUILTIN_EXTENSIONS, *search_dirs(self.cwd, "extensions")]):
             for f in sorted(d.glob("*.py")):
                 spec = importlib.util.spec_from_file_location(f"devagent_ext_{f.stem}", f)
                 if not spec or not spec.loader:
@@ -217,6 +220,7 @@ class Agent:
                 try:
                     spec.loader.exec_module(module)
                     module.register(self)
+                    self.loaded_extensions.append((level, f))
                 except Exception as e:
                     # 模型写坏的扩展不能拖垮整个 Agent，跳过并提示
                     ui.error(f"[扩展 {f.name} 加载失败，已跳过] {e!r}")
@@ -339,7 +343,7 @@ class Agent:
                 break
             for call in reply["tool_calls"]:
                 name, args = call["name"], call["args"]
-                shown = args.get("command", "") if name == "bash" else f"{name} {args}"
+                shown = args.get("command", "") if name == "bash" else ui.tool_label(name, args)
                 self.last_action = " ".join(shown.split())[:60]
                 self.note("command", self.last_action)
                 ui.command(shown, self.label)

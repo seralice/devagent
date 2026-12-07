@@ -3,7 +3,8 @@
 对话内容直接打印进终端自己的滚动区，不开全屏界面，所以鼠标滚轮、选中复制都由终端处理。
 交互模式下输入框由 repl.py 常驻在最底部，打印的内容会出现在它上方。
 """
-import sys
+import io
+import json
 import threading
 import time
 
@@ -28,7 +29,7 @@ BG_ELEMENT = "#1e1e1e"   # 输入框、补全菜单底色
 BORDER = "#484848"
 BORDER_SUBTLE = "#3c3c3c"
 
-console = Console(theme=Theme({
+THEME = Theme({
     "markdown.code": GREEN,
     "markdown.h1": f"bold {TEXT}",
     "markdown.h2": f"bold {TEXT}",
@@ -42,7 +43,8 @@ console = Console(theme=Theme({
     "markdown.block_quote": MUTED,
     "markdown.hr": BORDER,
     "markdown.code_block": "none",
-}))
+})
+console = Console(theme=THEME)
 MAX_LINES = 6  # 命令输出在屏幕上只显示前几行，发给模型的仍是完整输出（截断由 output_limit 扩展决定）
 MAX_COMMAND_LINES = 3
 INDENT = 3     # 回答、工具调用统一缩进 3 格，和用户消息的竖条对齐
@@ -122,51 +124,133 @@ def output(text, label=""):
     console.print(Gutter(body, " " * INDENT + "│ ", mark_style=BORDER_SUBTLE))
 
 
-class Stream:
-    """流式输出：普通文本边收边打，思考内容先攒着、最后压成一行。
+LIVE_LINES = 18           # 活动区域最多显示多少行（只看最新的部分，完整内容结束后打印到滚动区）
+last_thinking = ""        # 上一次的完整思考内容，Ctrl+O 或 /think 查看
 
-    直接写 sys.stdout：交互模式下它被 patch_stdout 接管过，写出来的内容会出现在输入框上方。
-    思考内容不逐字打的原因：一个 Coder 模型一次思考几千字，铺满整屏就把真正的回答挤走了；
-    而且思考内容不进对话历史（见 providers.ChatProvider.stream），所以只在步骤结束时给一行摘要。
+
+def to_ansi(renderable, width):
+    """离屏渲染成带颜色的字符串，交给输入框上方的活动区域显示。"""
+    c = Console(file=io.StringIO(), force_terminal=True, color_system="truecolor", width=width, theme=THEME)
+    with c.capture() as cap:
+        c.print(renderable)
+    return cap.get()
+
+
+def thinking_line(seconds, chars, done):
+    verb = "思考了" if done else "思考中"
+    tail = " · Ctrl+O 查看" if done else ""
+    return Text(f"∴ {verb} {seconds:.0f}s · {chars} 字{tail}", f"italic {MUTED}")
+
+
+def answer_block(text):
+    """一段回答：第一行前面一个圆点，其余行缩进对齐，正文按 Markdown 渲染。"""
+    return Gutter(AnswerMarkdown(text), " ● ", " " * INDENT, mark_style=TEXT)
+
+
+class Stream:
+    """流式输出（只在交互模式用）：正在生成的回答不直接写 stdout，而是放在输入框上方的活动区域里，
+    输入框每次刷新时整段重新渲染 Markdown；这一次模型调用结束（end）后，再整段打印到终端滚动区。
+
+    以前边收边 sys.stdout.write 有两个问题：patch_stdout 要攒到换行才真正写出去，没写出去的半行
+    会被下一次重绘的输入框盖掉（丢字）；原始文字也没法渲染 Markdown。思路来自 Pi / Claude Code：
+    写完的消息进滚动区，只有正在写的那一条是"活"的。
+    思考内容在屏幕上只显示一行（∴ 思考了 Ns），全文按 Ctrl+O 或 /think 查看。
     """
 
-    def __init__(self, label=""):
-        self.label = label
-        self.started = False
-        self.reasoning_chars = 0
-        self.reasoning_head = ""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
 
-    def text(self, delta):
-        if not self.started:
-            if self.label:
-                sys.stdout.write(" " * INDENT)
-                console.print(_tag(self.label), end="", highlight=False)
-            sys.stdout.write(chr(10) + " " * INDENT)
-            self.started = True
-        sys.stdout.write(delta)
-        sys.stdout.flush()
+    def reset(self):
+        self.active = False
+        self.body = []        # 正文片段
+        self.thought = []     # 思考片段
+        self.think_start = None
+        self.think_end = None
+        self._cache = (None, None, "")
+
+    def _begin(self):
+        self.active = True
 
     def reasoning(self, delta):
-        self.reasoning_chars += len(delta)
-        if not self.reasoning_head:
-            self.reasoning_head = " ".join(delta.split())[:48]
+        with self.lock:
+            self._begin()
+            if self.think_start is None:
+                self.think_start = time.monotonic()
+            self.thought.append(delta)
+
+    def text(self, delta):
+        with self.lock:
+            self._begin()
+            if self.think_start is not None and self.think_end is None:
+                self.think_end = time.monotonic()
+            self.body.append(delta)
+
+    def _think_secs(self):
+        return (self.think_end or time.monotonic()) - self.think_start
+
+    def live(self, width):
+        """活动区域的内容（输入框线程每 0.15 秒调一次）。正文没变就用缓存，不重复解析 Markdown。"""
+        with self.lock:
+            if not self.active:
+                return ""
+            parts = []
+            if self.thought:
+                parts.append(thinking_line(self._think_secs(), len("".join(self.thought)), self.think_end is not None))
+            body = "".join(self.body)
+            key = (len(body), width)
+            if self._cache[:2] == key:
+                rendered = self._cache[2]
+            else:
+                rendered = to_ansi(answer_block(body), width) if body.strip() else ""
+                self._cache = (*key, rendered)
+        head = to_ansi(Group(*parts), width) if parts else ""
+        lines = rendered.rstrip(chr(10)).splitlines()
+        if len(lines) > LIVE_LINES:
+            lines = [" " * INDENT + "…"] + lines[-LIVE_LINES:]
+        return head + chr(10).join(lines)
 
     def end(self):
-        if self.started:
-            sys.stdout.write(chr(10))
-            sys.stdout.flush()
-            self.started = False
-        if self.reasoning_chars:
-            head = f" · {self.reasoning_head}…" if self.reasoning_head else ""
-            console.print(Text(" " * INDENT + f"╎ 思考 {self.reasoning_chars} 字（已折叠）{head}", MUTED))
-            self.reasoning_chars, self.reasoning_head = 0, ""
+        """一次模型调用结束：先清掉活动区域，再把思考那一行和渲染好的回答打印到滚动区。被中断时也会走到这里，已收到的部分不丢。"""
+        global last_thinking
+        with self.lock:
+            if not self.active:
+                return
+            body, thought = "".join(self.body).strip(), "".join(self.thought)
+            secs = self._think_secs() if self.thought else 0
+            self.reset()
+        console.print()
+        if thought:
+            last_thinking = thought
+            console.print(Text(" " * INDENT) + thinking_line(secs, len(thought), True))
+        if body:
+            if thought:
+                console.print()
+            console.print(answer_block(body))
+
+
+def show_thinking():
+    if not last_thinking.strip():
+        info("还没有思考内容")
+        return
+    console.print()
+    console.print(Gutter(Text(last_thinking.strip(), f"italic {MUTED}"), " " * INDENT + "∴ ", " " * INDENT + "  ", mark_style=MUTED))
+
+
+def tool_label(name, args):
+    """非 bash 工具在屏幕上的一行描述。swarm 的参数里有整段 brief，原样打出来会刷满一屏。"""
+    if name == "swarm":
+        names = [str(w.get("name")) for w in args.get("workers") or [] if isinstance(w, dict)]
+        return f"swarm 派出 {'、'.join(names)}" + (" + verifier" if args.get("verifier") else "")
+    text = json.dumps(args, ensure_ascii=False)
+    return f"{name} {text[:120]}{'…' if len(text) > 120 else ''}"
 
 
 def answer(text, streamed=False):
     if streamed and text:
-        return  # 已经边收边打在屏幕上，再渲染一遍会重复
+        return  # Stream.end 已经把渲染好的回答打印到滚动区，再打一遍会重复
     console.print()
-    console.print(Gutter(AnswerMarkdown(text or "（模型没有给出文字回答）"), " " * INDENT))
+    console.print(answer_block(text or "（模型没有给出文字回答）"))
 
 
 def info(text, label=""):
@@ -245,6 +329,7 @@ def banner_renderable(agent):
         row("/model", "切换模型"),
         row("↑ ↓", "翻输入历史"),
         row("Ctrl+C", "中断任务；空输入时连按两次退出"),
+        row("Ctrl+O", "查看上一次的完整思考"),
         Text(),
     )
 
